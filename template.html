@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><link rel="icon" href="data:,">
+<title>前倒しキュー｜体験デモ</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#1a2a22;background:#ecf2eb;font:1rem/1.65 system-ui,sans-serif}main{width:min(48rem,100% - 2rem);margin:clamp(1.25rem,5vw,4rem) auto}h1,h2,p{margin-block:0 .6rem}h1{font-size:clamp(2rem,7vw,3rem)}.label{color:#28634a;font-weight:750}.panel,details{background:white;border:1px solid #bfcfc4;border-radius:1rem;margin-block:1rem;padding:1rem}fieldset{display:flex;flex-wrap:wrap;gap:1rem;border:0;padding:0;margin:0}legend{font-weight:700;margin-bottom:.5rem}label{display:grid;gap:.2rem}select,button{font:inherit;min-height:44px;border:1px solid #79968a;background:#fff;color:inherit;border-radius:.5rem;padding:.2rem .75rem}button{cursor:pointer}button.primary{background:#245544;color:#fff}summary{cursor:pointer;font-weight:750;min-height:44px}ul{margin:0;padding-left:1.3rem}p.meta{color:#435b50}a:focus-visible,select:focus-visible,button:focus-visible,summary:focus-visible{outline:3px solid #a15c18;outline-offset:3px}.small{font-size:.9rem}
+</style>
+</head>
+<body><main>
+<p class="label">人工データで試す体験デモ</p><h1>前倒しキュー</h1><p>使える時間と機器を選ぶと、今すぐ進められる作業が見えてきます。</p>
+<div class="panel"><fieldset><legend>今の作業条件</legend>
+<label>使える時間<select id="minutes"><option value="10">10分</option><option value="30" selected>30分</option><option value="60">60分</option></select></label>
+<label>いま使える機器<select id="device"><option value="any">機器の制約なし</option><option value="phone">スマホ</option></select></label>
+</fieldset></div>
+<section class="panel" aria-labelledby="next-title"><h2 id="next-title">次にやる作業</h2><div id="next" role="status" aria-atomic="true"></div><button id="complete" class="primary" type="button">この作業を完了</button></section>
+<details open><summary>ほかに進められる作業</summary><ul id="eligible"></ul></details>
+<details><summary>条件に合わない作業</summary><ul id="unavailable"></ul></details>
+<details><summary>返答待ちの作業</summary><ul id="waiting"></ul></details>
+<details><summary>完了した作業</summary><ul id="done"></ul></details>
+<p class="small">デモ上の「今日」は6月1日です。操作内容は保存されません。スプレッドシートやカレンダーには接続しません。</p>
+<button id="reset" type="button">最初に戻す</button>
+</main>
+<script>
+/* QUEUE_SOURCE */
+const seed = [
+ {id:1,title:"案内文を見直す",due:"2030-06-01",minutes:10,device:"any",priority:"high",status:"open"},
+ {id:2,title:"共有用の資料を整える",due:"2030-06-01",minutes:30,device:"any",priority:"normal",status:"open"},
+ {id:3,title:"会場の空き状況を確認する",due:"2030-06-02",minutes:10,device:"phone",priority:"normal",status:"open"},
+ {id:4,title:"持ち物リストを作る",due:"2030-06-03",minutes:60,device:"any",priority:"normal",status:"open"},
+ {id:5,title:"日程の候補を送る",minutes:10,device:"any",priority:"normal",status:"done"},
+ {id:6,title:"回答が届いたら日程を確定する",minutes:10,device:"any",priority:"normal",status:"waiting"},
+];
+let tasks = seed;
+const el = id => document.getElementById(id);
+const deviceLabel = {phone:"スマホ",any:"なんでも"};
+const row = t => t.title + "（" + t.minutes + "分・" + deviceLabel[t.device] + (t.due ? "・期限 " + t.due.slice(5).replace("-", "/") : "") + "）";
+let current;
+function render() {
+  const {eligible,unavailable,waiting,done} = selectTasks(tasks,"2030-06-01",el("device").value,Number(el("minutes").value));
+  current=eligible[0];
+  el("next").textContent=current ? row(current) : "今の条件に合う作業はありません。";
+  el("complete").disabled=!current;
+  for (const [key, items] of Object.entries({eligible:eligible.slice(1),unavailable,waiting,done})) {
+    el(key).replaceChildren(...(items.length ? items.map(row) : ["該当なし"]).map(label => {
+      const item=document.createElement("li"); item.textContent=label; return item;
+    }));
+  }
+}
+el("complete").addEventListener("click",()=>{if(current) tasks=advanceStatus(tasks,current.id); render();});
+el("reset").addEventListener("click",()=>{tasks=seed; el("device").value="any"; el("minutes").value="30"; render();});
+el("device").addEventListener("change",render);
+el("minutes").addEventListener("change",render);
+render();
+</script></body></html>
