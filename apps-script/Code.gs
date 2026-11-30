@@ -1,0 +1,306 @@
+/* Portable Sheets/Calendar adapter. Never uses the default calendar. */
+const FQ_TASKS = 'FQ Tasks';
+const FQ_HEADER = ['id','title','project','status','due','priority','minutes','actual','split','device','after','pauseUntil','eventId','start'];
+const FQ_DASHBOARD = 'FQ Dashboard';
+const FQ_SLOT_HEADER = ['start','end','device'];
+const FQ_CALENDAR = 'FQ Portfolio Sandbox';
+const FQ_OWNER_TAG = 'forward-queue-owner';
+const FQ_TASK_TAG = 'forward-queue-task';
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('前倒しキュー（検証用）')
+    .addItem('架空のサンプルを用意', 'fqSeed')
+    .addItem('専用カレンダーを接続', 'fqConnect')
+    .addSeparator().addItem('次の候補をプレビュー', 'fqPreview')
+    .addItem('候補を着手・前倒し', 'fqStart')
+    .addItem('作業を完了', 'fqFinish')
+    .addItem('分割作業を中断', 'fqPauseSegment')
+    .addItem('休憩を記録', 'fqRest')
+    .addItem('月間配置プレビュー', 'fqMonthlyPreview')
+    .addItem('月間配置を適用', 'fqMonthlyApply')
+    .addItem('架空の月次ルールからタスクを生成', 'fqGenerateSampleRecurring')
+    .addToUi();
+}
+
+function fqSeed() {
+  fqWithLock_(() => {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    if ([FQ_TASKS,FQ_DASHBOARD,'FQ Slots'].some(n=>ss.getSheetByName(n))) throw new Error('Existing FQ sheets were not changed. Start in a new spreadsheet.');
+    const tasks = ss.insertSheet(FQ_TASKS);
+    tasks.getRange('E:E').setNumberFormat('@');
+    tasks.getRange('L:L').setNumberFormat('@');
+    const rows = [
+      ['DEMO-A','資料を送付','展示会','open','','high',15,0,false,'any','','','',null],
+      ['DEMO-B','送付記録を整理','展示会','prerequisite','','normal',10,0,false,'any','DEMO-A','','',null],
+      ['DEMO-C','回答を確認','展示会','external','','normal',10,0,false,'any','','','',null],
+      ['DEMO-D','展示リストを点検','展示会','open','','normal',60,0,true,'any','','','',null],
+    ];
+    tasks.getRange(1,1,rows.length+1,FQ_HEADER.length).setValues([FQ_HEADER,...rows.map(r=>r.map(v=>v===null?'':v))]);
+    const dashboard = ss.insertSheet(FQ_DASHBOARD);
+    dashboard.getRange('A1:B9').setValues([
+      ['接続する専用カレンダーID',''],
+      ['今使える機器（B8の分類から選択）','any'],
+      ['空きの判定（free または windows）','free'],
+      ['作業枠の予定名の先頭（windows のみ）',''],
+      ['切り替え用の余白（分）',10],
+      ['作業枠の刻み（分リスト、または exact）','5,10,15,30,45,60,90,120'],
+      ['前倒しで空いた元の枠を補充する（TRUE/FALSE）',true],
+      ['機器の分類（カンマ区切り。any 必須）','any,phone'],
+      ['休憩の上限（分）',10],
+    ]);
+    ss.insertSheet('FQ Slots').getRange('A1:C1').setValues([FQ_SLOT_HEADER]);
+  });
+}
+
+function fqConnect() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(FQ_DASHBOARD);
+  if (!sheet) throw new Error('Run sample setup first.');
+  const before = String(sheet.getRange('B1').getValue()).trim();
+  if (!before) throw new Error('Set the ID of a newly created secondary calendar named ' + FQ_CALENDAR + ' in FQ Dashboard!B1.');
+  const cal = CalendarApp.getCalendarById(before);
+  if (!cal || cal.getName() !== FQ_CALENDAR || !cal.isOwnedByMe() || before === CalendarApp.getDefaultCalendar().getId()) {
+    throw new Error('Only a self-owned secondary sandbox calendar can be connected.');
+  }
+  PropertiesService.getDocumentProperties().setProperty('FQ_CONNECTED_ID',before);
+  SpreadsheetApp.getUi().alert('専用カレンダーを確認しました。イベントは作成していません。');
+}
+
+/* Menus interact only on a deliberate click; no installed triggers or web endpoint. */
+function fqPreview() {
+  const s = fqSnapshot_();
+  const query = fqSummary_(s);
+  SpreadsheetApp.getUi().alert(query);
+}
+function fqStart() {
+  const before = FQ.startTask(...fqStartInput_(fqSnapshot_()));
+  if (!before) return SpreadsheetApp.getUi().alert('現在の条件に合うタスクがありません。');
+  if (!fqConfirm_('採用: ' + before.action.taskId + ' / ' + before.reason +
+      (before.replacement ? '\n元枠の補充: ' + before.replacement.taskId : ''))) return;
+  fqWithLock_(() => {
+    const s = fqSnapshot_();
+    const after = FQ.startTask(...fqStartInput_(s));
+    const signature = p=>p && JSON.stringify([p.action.kind,p.action.taskId,p.action.eventId,
+      p.action.end-p.action.start,p.replacement?.taskId,p.replacement?.start,p.replacement?.end]);
+    if (signature(before) !== signature(after)) throw new Error('Candidate changed. Preview again.');
+    fqApplyAssignment_(s,after.action,'working');
+    if (after.replacement) fqApplyAssignment_(s,after.replacement,'scheduled');
+  });
+}
+function fqFinish() { fqComplete_(true); }
+function fqPauseSegment() { fqComplete_(false); }
+
+function fqComplete_(done) {
+  if (!fqConfirm_(done ? '作業を完了し、後続の前工程待ちを判定します。' : '分割作業の実績のみ記録します。')) return;
+  fqWithLock_(() => {
+    const s = fqSnapshot_();
+    const working = s.tasks.filter(t=>t.status==='working');
+    if (working.length !== 1) throw new Error('Exactly one working task is required.');
+    const task = working[0];
+    const ev = fqOwnedEvent_(s,task.eventId,task.id);
+    const start = ev.getStartTime();
+    const end = new Date(s.now);
+    if (end <= start) throw new Error('No elapsed time.');
+    const next = FQ.finishTask(s.tasks,task.id,Math.floor((end-start)/60000),done);
+    const overlaps = end.getTime() > ev.getEndTime().getTime() &&
+      s.cal.getEvents(ev.getEndTime(),end).some(e=>e.getId()!==ev.getId() &&
+        !e.isAllDayEvent() && !['work-window','transparent'].includes(fqKind_(e,s.owner,s.policy)));
+    // Do not extend an event into another event. Actual task time is still recorded.
+    if (!overlaps) ev.setTime(start,end);
+    next.forEach((t,i)=>{
+      if (t===s.tasks[i]) return;
+      const sheet = s.sheet, row = s.tasks[i].row;
+      if (t.id===task.id) {
+        sheet.getRange(row,8).setValue(t.actual);
+        sheet.getRange(row,13,1,2).clearContent();
+      }
+      sheet.getRange(row,4).setValue(t.status);
+    });
+  });
+}
+function fqRest() {
+  if (!fqConfirm_('設定した上限の範囲で、専用カレンダーの空き枠に休憩を記録します。')) return;
+  fqWithLock_(() => {
+    const s = fqSnapshot_();
+    if (s.tasks.some(t=>t.status==='working')) throw new Error('Finish or pause the task first.');
+    const free = FQ.availability(s.now,s.horizon,s.events,s.policy.buffer,s.policy);
+    if (free.minutes < 5) throw new Error('No break slot.');
+    const e = s.cal.createEvent('【休憩】',new Date(s.now),new Date(s.now+Math.min(s.policy.maxRest,free.minutes)*60000));
+    e.setTag(FQ_OWNER_TAG,s.owner);
+    e.setTag('forward-queue-kind','break');
+  });
+}
+function fqMonthlyPreview() {
+  const s = fqSnapshot_();
+  SpreadsheetApp.getUi().alert(fqDescribePlan_(s, fqMonthlyPlan_(s)));
+}
+function fqMonthlyApply() {
+  const before = fqSnapshot_(), plan = fqMonthlyPlan_(before);
+  if (!plan.length || !fqConfirm_(fqDescribePlan_(before,plan))) return;
+  fqWithLock_(() => {
+    const current = fqSnapshot_(), rebuilt = fqMonthlyPlan_(current);
+    if (JSON.stringify(plan)!==JSON.stringify(rebuilt)) throw new Error('Plan changed. Preview again.');
+    rebuilt.forEach(item=>fqApplyAssignment_(current,item,'scheduled'));
+  });
+}
+function fqGenerateSampleRecurring() {
+  if (!fqConfirm_('当月の架空の定期タスクを1件追加します。')) return;
+  fqWithLock_(() => {
+    const s = fqSnapshot_(), [year,month] = s.today.split('-').map(Number);
+    const rules = [{enabled:true,id:'DEMO-MONTHLY',day:31,task:{title:'展示用の素材リストを確認',
+      project:'展示会',priority:'normal',minutes:15,device:'any',split:false}}];
+    const tasks = FQ.makeMonthlyTasks(rules,s.tasks,year,month);
+    tasks.forEach(t=>s.sheet.appendRow([t.id,t.title,t.project,t.status,t.due,t.priority,t.minutes,0,t.split,t.device,'','','','']));
+  });
+}
+function fqDescribePlan_(s,result) {
+  return result.map(x=>x.taskId+'  '+Utilities.formatDate(new Date(x.start),s.zone,'yyyy-MM-dd HH:mm')+'  '+Math.round((x.end-x.start)/60000)+'分').join('\n') || '配置候補なし';
+}
+function fqMonthlyPlan_(s) {
+  const slotSheet = s.ss.getSheetByName('FQ Slots');
+  const raw = slotSheet.getDataRange().getValues();
+  if (raw.shift().join('|')!==FQ_SLOT_HEADER.join('|')) throw new Error('Unexpected slot columns.');
+  const slots = raw.filter(r=>r[0]).map(([start,end,device])=>{
+    if (!(start instanceof Date) || !(end instanceof Date) || end <= start ||
+        end.getTime()-start.getTime()>86400000 || (device && !s.policy.devices.includes(device))) {
+      throw new Error('Slots require start and end date-time cells and an optional configured device.');
+    }
+    return {start:start.getTime(),end:end.getTime(),day:Utilities.formatDate(start,s.zone,'yyyy-MM-dd'),device:String(device||s.device)};
+  });
+  if (slots.length>31) throw new Error('At most 31 slots per preview.');
+  const calendar = slots.flatMap(({start,end})=>s.cal.getEvents(new Date(start),new Date(end)).map(e=>fqEvent_(e,s.owner,s.policy)));
+  return FQ.monthlyPreview(s.tasks,slots,{now:s.now,device:s.device,calendar});
+}
+
+function fqWithLock_(work) {
+  const lock = LockService.getDocumentLock();
+  if (!lock || !lock.tryLock(5000)) throw new Error('Another operation is running.');
+  try { return work(); } finally { lock.releaseLock(); }
+}
+function fqConfirm_(message) {
+  const ui = SpreadsheetApp.getUi();
+  return ui.alert('前倒しキュー（専用カレンダー）',message,ui.ButtonSet.YES_NO)===ui.Button.YES;
+}
+function fqStartInput_(s) {
+  return [s.tasks,s.events,{now:s.now,today:s.today,horizon:s.horizon,device:s.device,buffer:s.policy.buffer,policy:s.policy,refill:s.policy.refill}];
+}
+function fqSummary_(s) {
+  const free = FQ.availability(s.now,s.horizon,s.events,s.policy.buffer,s.policy);
+  const first = s.tasks.some(t=>t.status==='working') ? null :
+    FQ.rank(s.tasks,{...s,minutes:free.minutes,now:s.now})[0];
+  const rest = FQ.breakSuggestion({now:s.now,events:s.events,minutes:free.minutes,hasCandidate:!!first,maxRest:s.policy.maxRest});
+  return '使える時間: '+free.minutes+'分\n'+(first ? first.task.title+' / '+first.reason : '候補なし')+
+    (rest.minutes ? '\n休憩候補: '+rest.minutes+'分' : '');
+}
+
+function fqSnapshot_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const dash = ss.getSheetByName(FQ_DASHBOARD);
+  const sheet = ss.getSheetByName(FQ_TASKS);
+  if (!sheet || !dash) throw new Error('Run sample setup first.');
+  const calId = String(dash.getRange('B1').getValue()).trim();
+  if (!calId || calId !== PropertiesService.getDocumentProperties().getProperty('FQ_CONNECTED_ID')) throw new Error('Connect the dedicated sandbox calendar first.');
+  const cal = CalendarApp.getCalendarById(calId);
+  if (!cal || !cal.isOwnedByMe() || cal.getName()!==FQ_CALENDAR || calId===CalendarApp.getDefaultCalendar().getId()) throw new Error('Unsafe calendar.');
+  const policy = fqReadPolicy_(dash);
+  const zone = ss.getSpreadsheetTimeZone();
+  if (zone!==cal.getTimeZone() || zone!==Session.getScriptTimeZone()) throw new Error('Match script, spreadsheet and calendar time zones.');
+  const raw = sheet.getDataRange().getValues();
+  if (raw.shift().join('|')!==FQ_HEADER.join('|')) throw new Error('Unexpected task columns.');
+  const owner = ss.getId(), date = new Date(), now = date.getTime();
+  date.setHours(23,59,59,999);
+  const horizon = date.getTime(), today = Utilities.formatDate(new Date(now),zone,'yyyy-MM-dd');
+  const tasks = raw.map((r,i)=>fqRow_(r,i+2,zone,policy.devices)).filter(Boolean);
+  const events = cal.getEvents(new Date(now-90*60000),date).map(e=>fqEvent_(e,owner,policy));
+  // A future scheduled task may be outside today's visible events; resolve linked events explicitly.
+  tasks.filter(t=>t.status==='scheduled' && t.eventId && !events.some(e=>e.id===t.eventId)).forEach(t=>{
+    const e = cal.getEventById(t.eventId);
+    if (e && e.getTag(FQ_OWNER_TAG)===owner && e.getTag(FQ_TASK_TAG)===t.id) {
+      // Include other events around the original future slot to avoid refilling occupied time.
+      for (const candidate of cal.getEvents(e.getStartTime(),e.getEndTime())) {
+        if (!events.some(x=>x.id===candidate.getId())) events.push(fqEvent_(candidate,owner,policy));
+      }
+      if (!events.some(x=>x.id===t.eventId)) events.push(fqEvent_(e,owner,policy));
+    }
+  });
+  const device = String(dash.getRange('B2').getValue());
+  if (!policy.devices.includes(device)) throw new Error('Device must be included in B8.');
+  return {ss,sheet,cal,tasks,events,now,today,horizon,device,owner,zone,policy};
+}
+
+function fqRow_(r,row,zone,devices = ['any','phone']) {
+  if (!r.some(v=>v!=='')) return null;
+  const [id,title,project,status,due,priority,minutes,actual,split,device,after,pauseUntil,eventId,start] = r;
+  const validIds = /^[A-Z0-9-]{1,60}$/;
+  const day = value=>{
+    const v = value instanceof Date ? Utilities.formatDate(value,zone,'yyyy-MM-dd') : String(value);
+    if (v && !/^\d{4}-\d{2}-\d{2}$/.test(v)) throw new Error('Use YYYY-MM-DD dates.');
+    return v;
+  };
+  const dependencies = String(after).split(',').map(x=>x.trim()).filter(Boolean);
+  if (!validIds.test(id) || !title || !project || !['open','external','working','done','scheduled','prerequisite'].includes(status) ||
+      !['high','normal','low'].includes(priority) || !Number.isInteger(minutes) || minutes<=0 ||
+      (actual!=='' && (!Number.isInteger(actual) || actual<0)) || !devices.includes(device) ||
+      dependencies.some(x=>!validIds.test(x))) throw new Error('Invalid task row ' + row);
+  return {row,id:String(id),title:String(title),project:String(project),status,due:day(due),priority,minutes,
+    actual:actual||0,split:split===true,device,after:dependencies,pauseUntil:day(pauseUntil),
+    eventId:String(eventId),start:start instanceof Date?start.getTime():null};
+}
+function fqReadPolicy_(dash) {
+  const read = cell=>String(dash.getRange(cell).getValue()).trim();
+  const mode = read('B3') || 'free', prefix = read('B4');
+  const rawBuffer = read('B5'), rawSteps = read('B6'), rawRefill = read('B7').toLowerCase();
+  const buffer = rawBuffer === '' ? 10 : Number(rawBuffer);
+  const steps = rawSteps.toLowerCase() === 'exact' ? null : (rawSteps ?
+    rawSteps.split(/[,、]/).map(s=>Number(s.trim())) : [5,10,15,30,45,60,90,120]);
+  const devices = (read('B8') || 'any,phone').split(/[,、]/).map(s=>s.trim());
+  const rawRest = read('B9'), maxRest = rawRest === '' ? 10 : Number(rawRest);
+  if (!devices.includes('any') || devices.length>20 || new Set(devices).size!==devices.length ||
+      devices.some(d=>!d || d.length>24) || !Number.isInteger(maxRest) || maxRest<5 || maxRest>120 ||
+      !['free','windows'].includes(mode) || (mode==='windows' && !prefix) || prefix.length > 80 ||
+      !Number.isInteger(buffer) || buffer<0 || buffer>120 ||
+      (steps && (steps.length>24 || steps.some(n=>!Number.isInteger(n) || n<5 || n>480))) ||
+      (rawRefill && !['true','false'].includes(rawRefill))) throw new Error('Check work policy settings in B3:B9.');
+  return {requireWindow:mode==='windows',prefix,buffer,steps,devices,maxRest,refill:rawRefill!=='false'};
+}
+function fqKind_(e,owner,policy) {
+  if (e.getTag(FQ_OWNER_TAG)===owner) return e.getTag(FQ_TASK_TAG)?'task':(e.getTag('forward-queue-kind')||'busy');
+  return policy?.requireWindow && e.getTitle().startsWith(policy.prefix) ? 'work-window' : 'busy';
+}
+function fqEvent_(e,owner,policy) {
+  const owned = e.getTag(FQ_OWNER_TAG)===owner;
+  return {id:e.getId(),taskId:owned?e.getTag(FQ_TASK_TAG):null,kind:fqKind_(e,owner,policy),
+    start:e.getStartTime().getTime(),end:e.getEndTime().getTime(),allDay:e.isAllDayEvent()};
+}
+function fqOwnedEvent_(s,id,taskId) {
+  const e = id && s.cal.getEventById(id);
+  if (!e || e.getTag(FQ_OWNER_TAG)!==s.owner || e.getTag(FQ_TASK_TAG)!==taskId ||
+    e.isRecurringEvent() || e.isAllDayEvent()) throw new Error('The linked event is not owned by this demo.');
+  return e;
+}
+
+function fqApplyAssignment_(s,action,status) {
+  const task = s.tasks.find(t=>t.id===action.taskId);
+  if (!task || !['open','prerequisite','scheduled'].includes(task.status)) throw new Error('Invalid task transition.');
+  const start = new Date(action.start), end = new Date(action.end);
+  const existing = s.cal.getEvents(start,end).filter(e=>!e.isAllDayEvent() && fqKind_(e,s.owner,s.policy)!=='work-window');
+  if (existing.length) throw new Error('The destination is no longer free.');
+  let e;
+  if (action.kind==='move') {
+    e = fqOwnedEvent_(s,action.eventId,task.id);
+    const oldStart = e.getStartTime();
+    if (oldStart.getTime()!==task.start) throw new Error('The linked event moved. Preview again.');
+    e.setTime(start,end);
+  } else {
+    if (task.status==='scheduled') throw new Error('Scheduled task must move its own event.');
+    e = s.cal.createEvent('【前倒し】'+task.title,start,end);
+    try { e.setTag(FQ_OWNER_TAG,s.owner); e.setTag(FQ_TASK_TAG,task.id); }
+    catch(err) {
+      // Only the newly created event in the sandbox is eligible for rollback.
+      try { e.deleteEvent(); } catch (_) {}
+      throw err;
+    }
+  }
+  s.sheet.getRange(task.row,13,1,2).setValues([[e.getId(),start]]);
+  s.sheet.getRange(task.row,4).setValue(status);
+}

@@ -1,0 +1,151 @@
+import fs from 'node:fs';
+import vm from 'node:vm';
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+
+const file = name => fs.readFileSync(new URL('../apps-script/'+name, import.meta.url),'utf8');
+
+function harness({linked = false, answer = 'yes', changeOnConfirmation = false, owned = true, primary = false, zone = 'UTC', settings = {}, windowTitle} = {}) {
+  const ownerTag = 'forward-queue-owner', taskTag = 'forward-queue-task';
+  const fixed = new Date('2030-03-12T10:00:00.000Z').getTime();
+  const at = (min)=>new Date(fixed+min*60000);
+  const out = {writes:[], msgs:[], clock:fixed};
+  const owner = 'synthetic-sheet';
+  const inbox = ['id','title','project','status','due','priority','minutes','actual','split','device','after','pauseUntil','eventId','start'];
+  const make = (id, status, after = '', more={})=>[id,id,'展示会',status,'','normal',15,0,!!more.split,'any',after,'',more.eventId||'',more.start||''];
+  const rows=[inbox,make('DEMO-A',linked?'scheduled':'open','',linked?{eventId:'alpha',start:at(120)}:{}),
+    make('DEMO-B','prerequisite','DEMO-A'), make('DEMO-C','external'), make('DEMO-D','open','',{split:true})];
+  const cells = (row, col, size=1)=>({
+    setValue(v){rows[row-1][col-1]=v;out.writes.push(['set',row,col]);return this;},
+    setValues(v){for(let i=0;i<size;i++) rows[row-1][col+i-1]=v[0][i];out.writes.push(['set-many',row,col]);return this;},
+    clearContent(){for(let i=0;i<size;i++) rows[row-1][col+i-1]='';out.writes.push(['clear',row,col]);return this;},
+  });
+  const sheet = { getDataRange:()=>({getValues:()=>rows.map(r=>r.slice())}),getRange:(r,c,_n,n)=>cells(r,c,n) };
+  const dash = { getRange:key=>({getValue:()=>Object.hasOwn(settings,key) ? settings[key] : key==='B1'?'synthetic-id':key==='B2'?'any':''}) };
+  const slots = { getDataRange:()=>({getValues:()=>[['start','end','device'],[at(240),at(270),'any']]}) };
+  const ss = { getId:()=>owner, getSpreadsheetTimeZone:()=>zone,
+    getSheetByName:n=>({'FQ Dashboard':dash,'FQ Tasks':sheet,'FQ Slots':slots})[n]||null };
+  const prop = {val:'synthetic-id',getProperty(){return this.val;},setProperty(_k,v){this.val=v;}};
+  const saved = new Map();
+  function newEvent(id,title,start,end,tags={}) {
+    return {
+      getId:()=>id, getTitle:()=>title, getStartTime:()=>start, getEndTime:()=>end,
+      getTag:key=>tags[key], isRecurringEvent:()=>false, isAllDayEvent:()=>false,
+      setTime(a,b){out.writes.push(['move',id]);start=a;end=b;return this;},
+      setTag(key,val){tags[key]=val;return this;},
+      deleteEvent(){saved.delete(id);out.writes.push(['delete',id]);},
+    };
+  }
+  if(linked) saved.set('alpha',newEvent('alpha','予約済み',at(120),at(150),{[ownerTag]:owner,[taskTag]:'DEMO-A'}));
+  if (windowTitle) saved.set('window',newEvent('window',windowTitle,at(-10),at(25)));
+  saved.set('other',newEvent('other','手動予定',at(50),at(60)));
+  const cal = { getId:()=> 'synthetic-id', getName:()=> 'FQ Portfolio Sandbox', isOwnedByMe:()=>owned,
+    getTimeZone:()=>zone,getEventById:id=>saved.get(id)||null,
+    getEvents:(a,b)=>[...saved.values()].filter(e=>e.getStartTime()<b && a<e.getEndTime()),
+    createEvent(title,a,b){
+      const id='generated-'+saved.size, e=newEvent(id,title,a,b);
+      saved.set(id,e);out.writes.push(['create',id]);return e;
+    }
+  };
+  const ui = {ButtonSet:{YES_NO:'yes-no'},Button:{YES:'yes'},alert(...params){
+    out.msgs.push(params[0]);
+    if(params.length===3 && changeOnConfirmation) saved.set('new',newEvent('new','新しい予定',at(-1),at(10)));
+    return answer;
+  }};
+  class MockDate extends Date {constructor(...args){if (args.length) super(...args); else super(out.clock);}}
+  const ctx=vm.createContext({
+    Date:MockDate,
+    Utilities:{formatDate(_,__,format){return format==='yyyy-MM-dd'?'2030-03-12':'2030-03-12 14:00';}},
+    Session:{getScriptTimeZone:()=>zone},
+    SpreadsheetApp:{getActiveSpreadsheet:()=>ss,getUi:()=>ui},
+    CalendarApp:{getCalendarById:()=>cal,getDefaultCalendar:()=>({getId:()=>primary?'synthetic-id':'synthetic-primary'})},
+    PropertiesService:{getDocumentProperties:()=>prop},
+    LockService:{getDocumentLock:()=>({tryLock:()=>true,releaseLock(){}})},
+  });
+  vm.runInContext(file('Core.gs')+'\n'+file('Code.gs'),ctx);
+  Object.assign(out,{rows,saved,prop,ctx,at,run:fn=>vm.runInContext(fn+'()',ctx)});
+  // Date cells need the same runtime Date constructor as the adapter.
+  const makeDate = t=>vm.runInContext('new Date('+t.getTime()+')',ctx);
+  if(linked) rows[1][13]=makeDate(at(120));
+  slots.getDataRange = ()=>({getValues:()=>[['start','end','device'],[makeDate(at(240)),makeDate(at(270)),'any']]});
+  return out;
+}
+
+test('preview and declined action do not mutate sheets or events',()=>{
+  const h=harness({answer:'no'});
+  h.run('fqPreview');h.run('fqStart');h.run('fqMonthlyPreview');h.run('fqMonthlyApply');
+  assert.equal(h.writes.length,0);
+  assert.equal(h.rows[1][3],'open');
+  assert.match(h.msgs[0],/30分/);
+});
+
+test('existing primary or non-owned calendar fails closed',()=>{
+  for(const bad of [{primary:true},{owned:false}]){
+    const h=harness(bad);
+    assert.throws(()=>h.run('fqConnect'),/secondary sandbox/);
+    assert.throws(()=>h.run('fqPreview'),/Unsafe calendar/);
+    assert.equal(h.writes.length,0);
+  }
+});
+
+test('confirmed pull-forward moves the linked event, refills its slot and completes only the task',()=>{
+  const h=harness({linked:true});
+  h.run('fqStart');
+  assert.equal(h.saved.get('alpha').getStartTime().getTime(),h.at(0).getTime());
+  assert.equal(h.rows[1][3],'working');
+  assert.equal(h.rows[4][3],'scheduled');
+  assert.equal(h.saved.get(h.rows[4][12]).getStartTime().getTime(),h.at(120).getTime());
+  assert.deepEqual(h.writes.filter(([kind])=>kind==='create'||kind==='move').map(([kind])=>kind),['move','create']);
+  h.clock=h.at(13).getTime();
+  h.run('fqFinish');
+  assert.equal(h.rows[1][7],13);
+  assert.equal(h.rows[1][3],'done');
+  assert.equal(h.rows[2][3],'open');
+  assert.equal(h.rows[3][3],'external');
+});
+
+test('monthly application uses fresh plan and records new appointments as scheduled',()=>{
+  const h=harness();
+  h.run('fqMonthlyPreview');
+  assert.equal(h.writes.length,0);
+  h.run('fqMonthlyApply');
+  assert.equal(h.rows[1][3],'scheduled');
+  assert.equal(h.rows[4][3],'scheduled');
+  assert.equal(h.saved.get(h.rows[4][12]).getStartTime().getTime(),h.at(255).getTime());
+});
+
+test('new event arriving between confirmation and apply invalidates the proposed start',()=>{
+  const h=harness({changeOnConfirmation:true});
+  assert.throws(()=>h.run('fqStart'),/Candidate changed/);
+  assert.equal(h.writes.length,0);
+  assert.equal(h.rows[1][3],'open');
+});
+
+
+test('adapter defaults to unrestricted availability and lets the installer opt into a custom work window',()=>{
+  const free=harness();
+  free.run('fqPreview');
+  assert.match(free.msgs.at(-1),/30分/);
+  const notNow=harness({settings:{B3:'windows',B4:'Focus ',B5:0,B6:'exact'}});
+  notNow.run('fqPreview');
+  assert.match(notNow.msgs.at(-1),/0分/);
+  notNow.run('fqStart');
+  assert.equal(notNow.writes.length,0);
+  const allowed=harness({settings:{B3:'windows',B4:'Focus ',B5:0,B6:'exact',B8:'any,laptop',B2:'laptop'},windowTitle:'Focus morning'});
+  allowed.run('fqPreview');
+  assert.match(allowed.msgs.at(-1),/25分/);
+  allowed.run('fqStart');
+  assert.equal(allowed.rows[1][3],'working');
+});
+
+test('refill is optional and invalid window configuration is rejected without writes',()=>{
+  const h=harness({linked:true,settings:{B7:false}});
+  h.run('fqStart');
+  assert.equal(h.rows[4][3],'open');
+  assert.equal(h.writes.filter(([op])=>op==='create').length,0);
+  for (const settings of [{B3:'windows'},{B6:'15,0'},{B8:'phone'},{B9:0}]) {
+    const bad=harness({settings});
+    assert.throws(()=>bad.run('fqStart'),/work policy/);
+    assert.equal(bad.writes.length,0);
+  }
+});

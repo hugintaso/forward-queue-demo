@@ -1,0 +1,17 @@
+{
+  "clock": "2030-03-12T01:00:00.000Z",
+  "horizon": "2030-03-12T06:00:00.000Z",
+  "today": "2030-03-12",
+  "device": "any",
+  "tasks": [
+    {"id":"DEMO-A","title":"資料を送付","project":"展示会","status":"scheduled","due":"2030-03-12","priority":"high","minutes":20,"actual":0,"split":false,"device":"any","eventId":"synthetic-A","start":"2030-03-12T04:00:00.000Z"},
+    {"id":"DEMO-B","title":"送付記録を整理","project":"展示会","status":"prerequisite","due":"2030-03-12","priority":"normal","minutes":10,"actual":0,"split":false,"device":"any","after":["DEMO-A"]},
+    {"id":"DEMO-C","title":"回答を確認","project":"展示会","status":"external","due":"2030-03-12","priority":"normal","minutes":10,"actual":0,"split":false,"device":"any"},
+    {"id":"DEMO-D","title":"展示リストを点検","project":"展示会","status":"open","due":"2030-03-14","priority":"normal","minutes":55,"actual":0,"split":true,"device":"any"},
+    {"id":"DEMO-E","title":"印刷設定を確認","project":"展示会","status":"open","due":"2030-03-15","priority":"normal","minutes":15,"actual":0,"split":false,"device":"any","pauseUntil":"2030-03-20"}
+  ],
+  "calendar": [
+    {"id":"synthetic-appointment","kind":"busy","start":"2030-03-12T01:50:00.000Z","end":"2030-03-12T02:30:00.000Z"},
+    {"id":"synthetic-A","kind":"task","taskId":"DEMO-A","start":"2030-03-12T04:00:00.000Z","end":"2030-03-12T04:30:00.000Z"}
+  ]
+}
