@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 
 const file = name => fs.readFileSync(new URL('../apps-script/'+name, import.meta.url),'utf8');
 
-function harness({linked = false, answer = 'yes', changeOnConfirmation = false, owned = true, primary = false, zone = 'UTC', settings = {}, windowTitle} = {}) {
+function harness({linked = false, answer = 'yes', changeOnConfirmation = false, owned = true, primary = false, zone = 'UTC', settings = {}, windowTitle, selection = '1'} = {}) {
   const ownerTag = 'forward-queue-owner', taskTag = 'forward-queue-task';
   const fixed = new Date('2030-03-12T10:00:00.000Z').getTime();
   const at = (min)=>new Date(fixed+min*60000);
@@ -52,10 +52,14 @@ function harness({linked = false, answer = 'yes', changeOnConfirmation = false, 
       saved.set(id,e);out.writes.push(['create',id]);return e;
     }
   };
-  const ui = {ButtonSet:{YES_NO:'yes-no',OK:'ok'},Button:{YES:'yes'},alert(...params){
+  const ui = {ButtonSet:{YES_NO:'yes-no',OK:'ok',OK_CANCEL:'ok-cancel'},Button:{YES:'yes',OK:'ok'},prompt(...params){
+    out.lastPrompt=params;
+    return {getSelectedButton:()=>selection===null?'cancel':'ok',getResponseText:()=>selection};
+  },alert(...params){
     out.msgs.push(params[0]);
     out.lastDialog=params;
-    if(params.length===3 && changeOnConfirmation) saved.set('new',newEvent('new','新しい予定',at(-1),at(10)));
+    if(params[2]==='yes-no' && changeOnConfirmation) saved.set('new',newEvent('new','新しい予定',at(-1),at(10)));
+    if(params[2]==='yes-no' && out.confirmHook) out.confirmHook();
     return answer;
   }};
   class MockDate extends Date {constructor(...args){if (args.length) super(...args); else super(out.clock);}}
@@ -93,6 +97,89 @@ test('daily timeline reads only the dedicated calendar and resolves status by th
   h.rows[1][12]='different-event';
   h.run('fqTodayTimeline');
   assert.doesNotMatch(h.lastDialog[1],/scheduled/);
+});
+
+test('today menu can start the selected future event and refill its vacated slot',()=>{
+  const h=harness({linked:true});
+  h.run('fqStartFromToday');
+  assert.match(h.lastPrompt[1],/12:00 予約済み/);
+  assert.doesNotMatch(h.lastPrompt[1],/手動予定/);
+  assert.equal(h.rows[1][3],'working');
+  assert.equal(h.rows[4][3],'scheduled');
+  assert.equal(h.saved.get('alpha').getStartTime().getTime(),h.at(0).getTime());
+});
+
+test('start inside a booked slot counts from actual start and does not refill the active slot',()=>{
+  const h=harness({linked:true});
+  h.clock=h.at(123).getTime();
+  h.run('fqStartFromToday');
+  assert.equal(h.saved.get('alpha').getStartTime().getTime(),h.clock);
+  assert.equal(h.saved.size,2);
+  h.clock=h.at(130).getTime();
+  h.run('fqFinish');
+  assert.equal(h.rows[1][7],7);
+});
+
+test('a changed scheduled slot after confirmation causes no writes',()=>{
+  const h=harness({linked:true});
+  h.confirmHook=()=>h.saved.get('alpha').setTime(h.at(120),h.at(155));
+  assert.throws(()=>h.run('fqStartFromToday'),/Candidate changed/);
+  assert.equal(h.rows[1][3],'scheduled');
+  assert.deepEqual(h.writes,[['move','alpha']]); // external edit, not the application
+});
+
+test('an overlapping manual event stops starting from an active calendar slot',()=>{
+  const h=harness({linked:true});
+  h.saved.get('other').setTime(h.at(120),h.at(128));
+  h.writes.length=0;
+  h.clock=h.at(123).getTime();
+  h.run('fqStartFromToday');
+  assert.deepEqual(h.writes,[]);
+  assert.equal(h.rows[1][3],'scheduled');
+});
+
+test('a calendar edit during pause confirmation does not complete a different segment',()=>{
+  const h=harness();
+  h.rows[1][8]=true;
+  h.run('fqStart');
+  const e=h.saved.get(h.rows[1][12]);
+  h.clock=h.at(6).getTime();
+  h.confirmHook=()=>e.setTime(h.at(1),h.at(15));
+  assert.throws(()=>h.run('fqPauseSegment'),/working segment changed/);
+  assert.equal(h.rows[1][3],'working');
+  assert.equal(h.rows[1][7],0);
+});
+
+test('interrupt and explicitly resume the same split task, keeping elapsed minutes across two events',()=>{
+  const h=harness();
+  h.rows[1][7]=0;
+  h.rows[1][8]=true;
+  h.run('fqStart');
+  const first=h.rows[1][12];
+  h.clock=h.at(6).getTime();
+  h.run('fqPauseSegment');
+  assert.equal(h.rows[1][3],'open');
+  assert.equal(h.rows[1][7],6);
+  assert.equal(h.rows[2][3],'prerequisite');
+  h.clock=h.at(8).getTime();
+  h.run('fqResumeSegment');
+  assert.match(h.lastPrompt[1],/DEMO-A.*実績 6分/);
+  assert.notEqual(h.rows[1][12],first);
+  assert.equal(h.saved.get(first).getEndTime().getTime(),h.at(6).getTime());
+  h.clock=h.at(17).getTime();
+  h.run('fqFinish');
+  assert.equal(h.rows[1][7],15);
+  assert.equal(h.rows[2][3],'open');
+  assert.equal(h.rows[3][3],'external');
+});
+
+test('cancelled choice and invalid row numbers do not mutate',()=>{
+  const a=harness({linked:true,selection:null});
+  a.run('fqStartFromToday');
+  assert.deepEqual(a.writes,[]);
+  const b=harness({linked:true,selection:'2'});
+  assert.throws(()=>b.run('fqStartFromToday'),/Choose a displayed number/);
+  assert.deepEqual(b.writes,[]);
 });
 
 test('existing primary or non-owned calendar fails closed',()=>{

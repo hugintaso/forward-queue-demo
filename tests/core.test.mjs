@@ -58,7 +58,7 @@ test('moves precisely the linked future event and proposes an unblocked replacem
     task('B',{minutes:25})];
   const calendar=[event(50,60), event(120,150,'task',{id:'E',taskId:'A'})];
   const plan=FQ.startTask(rows,calendar,ctx);
-  assert.deepEqual(json(plan.action),{kind:'move',taskId:'A',eventId:'E',start:t(0),end:t(15)});
+  assert.deepEqual(json(plan.action),{kind:'move',taskId:'A',eventId:'E',oldEnd:t(150),start:t(0),end:t(15)});
   assert.equal(plan.replacement.taskId,'B');
   assert.equal(plan.replacement.start,t(120));
   assert.equal(FQ.startTask(rows,[...calendar,event(130,145)],ctx).replacement,null);

@@ -13,9 +13,11 @@ function onOpen() {
     .addItem('専用カレンダーを接続', 'fqConnect')
     .addSeparator().addItem('次の候補をプレビュー', 'fqPreview')
     .addItem('今日の予定とタスクの状態を確認', 'fqTodayTimeline')
+    .addItem('今日の予定から着手する', 'fqStartFromToday')
     .addItem('候補を着手・前倒し', 'fqStart')
     .addItem('作業を完了', 'fqFinish')
     .addItem('分割作業を中断', 'fqPauseSegment')
+    .addItem('中断した作業を再開', 'fqResumeSegment')
     .addItem('休憩を記録', 'fqRest')
     .addItem('月間配置プレビュー', 'fqMonthlyPreview')
     .addItem('月間配置を適用', 'fqMonthlyApply')
@@ -73,33 +75,78 @@ function fqPreview() {
   const query = fqSummary_(s);
   SpreadsheetApp.getUi().alert(query);
 }
-function fqTodayTimeline() {
-  const s = fqSnapshot_();
+function fqTodayRows_(s) {
   const states = new Map(s.tasks.map(task=>[task.id,task]));
-  const rows = s.cal.getEventsForDay(new Date(s.now)).map(raw=>{
+  return s.cal.getEventsForDay(new Date(s.now)).map(raw=>{
     const event = fqEvent_(raw,s.owner,s.policy);
     const task = states.get(event.taskId);
     const linked = task && task.eventId === event.id;
     const title = String(raw.getTitle()).replace(/[\r\n\t]+/g,' ').slice(0,120);
     return {...event,title,status:linked ? task.status : null};
   }).sort((a,b)=>Number(b.allDay)-Number(a.allDay) || a.start-b.start || a.end-b.end || a.id.localeCompare(b.id));
+}
+function fqTodayTimeline() {
+  const s = fqSnapshot_(), rows = fqTodayRows_(s);
   const format = time=>Utilities.formatDate(new Date(time),s.zone,'HH:mm');
   const lines = rows.slice(0,50).map(e=>(e.allDay?'終日':format(e.start)+'–'+format(e.end))+
     ' '+e.title+(e.status?' ['+e.status+']':''));
   if (rows.length>50) lines.push('ほか '+(rows.length-50)+' 件');
   SpreadsheetApp.getUi().alert('今日の予定 '+s.today,lines.join('\n')||'予定はありません。',SpreadsheetApp.getUi().ButtonSet.OK);
 }
+function fqChooseRow_(title, rows) {
+  if (!rows.length) return null;
+  const ui = SpreadsheetApp.getUi(), shown = rows.slice(0,50);
+  const result = ui.prompt(title,shown.map((r,i)=>(i+1)+'. '+r.label).join('\n')+
+    '\n\n番号を入力してください。',ui.ButtonSet.OK_CANCEL);
+  if (result.getSelectedButton()!==ui.Button.OK) return null;
+  const input = result.getResponseText().trim();
+  if (!/^[1-9][0-9]?$/.test(input) || !shown[Number(input)-1]) throw new Error('Choose a displayed number.');
+  return shown[Number(input)-1];
+}
+function fqStartFromToday() {
+  const s = fqSnapshot_();
+  const options = fqTodayRows_(s).filter(e=>e.status==='scheduled' && !e.allDay && e.end>s.now)
+    .map(e=>({id:e.taskId,eventId:e.id,start:e.start,end:e.end,day:s.today,
+      label:Utilities.formatDate(new Date(e.start),s.zone,'HH:mm')+' '+e.title}));
+  if (!options.length) return SpreadsheetApp.getUi().alert('着手できる当日の連携予定はありません。');
+  const choice = fqChooseRow_('今日の予定から着手',options);
+  if (choice) fqStartChecked_(choice,'today');
+}
+function fqResumeSegment() {
+  const s = fqSnapshot_();
+  const options = s.tasks.filter(t=>t.status==='open' && t.split && t.actual>0)
+    .map(t=>({id:t.id,actual:t.actual,label:t.id+' '+t.title+'（実績 '+t.actual+'分）'}));
+  if (!options.length) return SpreadsheetApp.getUi().alert('再開できる分割作業はありません。');
+  const choice = fqChooseRow_('中断した作業を再開',options);
+  if (choice) fqStartChecked_(choice,'resume');
+}
 function fqStart() {
-  const before = FQ.startTask(...fqStartInput_(fqSnapshot_()));
+  fqStartChecked_(null,null);
+}
+function fqStartChecked_(choice,mode) {
+  function plan(s) {
+    const args=fqStartInput_(s);
+    if (choice) {
+      const task=s.tasks.find(t=>t.id===choice.id);
+      if (!task) return null;
+      if (mode==='today' && (s.today!==choice.day || task.eventId!==choice.eventId ||
+          !fqTodayRows_(s).some(e=>e.id===choice.eventId && e.taskId===choice.id &&
+            e.status==='scheduled' && e.start===choice.start && e.end===choice.end))) return null;
+      if (mode==='resume' && (task.status!=='open' || !task.split || task.actual!==choice.actual)) return null;
+      args[2].taskId=choice.id;
+    }
+    return FQ.startTask(...args);
+  }
+  const source = fqSnapshot_(), before = plan(source);
   if (!before) return SpreadsheetApp.getUi().alert('現在の条件に合うタスクがありません。');
   if (!fqConfirm_('採用: ' + before.action.taskId + ' / ' + before.reason +
       (before.replacement ? '\n元枠の補充: ' + before.replacement.taskId : ''))) return;
   fqWithLock_(() => {
     const s = fqSnapshot_();
-    const after = FQ.startTask(...fqStartInput_(s));
+    const after = plan(s);
     const signature = p=>p && JSON.stringify([p.action.kind,p.action.taskId,p.action.eventId,
-      p.action.end-p.action.start,p.replacement?.taskId,p.replacement?.start,p.replacement?.end]);
-    if (signature(before) !== signature(after)) throw new Error('Candidate changed. Preview again.');
+      p.action.oldEnd,p.action.end-p.action.start,p.replacement?.taskId,p.replacement?.start,p.replacement?.end]);
+    if (source.cal.getId()!==s.cal.getId() || signature(before) !== signature(after)) throw new Error('Candidate changed. Preview again.');
     fqApplyAssignment_(s,after.action,'working');
     if (after.replacement) fqApplyAssignment_(s,after.replacement,'scheduled');
   });
@@ -108,6 +155,10 @@ function fqFinish() { fqComplete_(true); }
 function fqPauseSegment() { fqComplete_(false); }
 
 function fqComplete_(done) {
+  const before = fqSnapshot_(), initial = before.tasks.filter(t=>t.status==='working');
+  if (initial.length!==1) throw new Error('Exactly one working task is required.');
+  const starting = fqOwnedEvent_(before,initial[0].eventId,initial[0].id);
+  const span = [starting.getStartTime().getTime(),starting.getEndTime().getTime()];
   if (!fqConfirm_(done ? '作業を完了し、後続の前工程待ちを判定します。' : '分割作業の実績のみ記録します。')) return;
   fqWithLock_(() => {
     const s = fqSnapshot_();
@@ -115,6 +166,11 @@ function fqComplete_(done) {
     if (working.length !== 1) throw new Error('Exactly one working task is required.');
     const task = working[0];
     const ev = fqOwnedEvent_(s,task.eventId,task.id);
+    if (before.cal.getId()!==s.cal.getId() || task.id!==initial[0].id ||
+        task.eventId!==initial[0].eventId || task.actual!==initial[0].actual ||
+        ev.getStartTime().getTime()!==span[0] || ev.getEndTime().getTime()!==span[1]) {
+      throw new Error('The working segment changed. Preview again.');
+    }
     const start = ev.getStartTime();
     const end = new Date(s.now);
     if (end <= start) throw new Error('No elapsed time.');
@@ -300,13 +356,15 @@ function fqApplyAssignment_(s,action,status) {
   const task = s.tasks.find(t=>t.id===action.taskId);
   if (!task || !['open','prerequisite','scheduled'].includes(task.status)) throw new Error('Invalid task transition.');
   const start = new Date(action.start), end = new Date(action.end);
-  const existing = s.cal.getEvents(start,end).filter(e=>!e.isAllDayEvent() && fqKind_(e,s.owner,s.policy)!=='work-window');
+  const existing = s.cal.getEvents(start,end).filter(e=>!e.isAllDayEvent() &&
+    !(action.kind==='move' && e.getId()===action.eventId) &&
+    !['work-window','transparent'].includes(fqKind_(e,s.owner,s.policy)));
   if (existing.length) throw new Error('The destination is no longer free.');
   let e;
   if (action.kind==='move') {
     e = fqOwnedEvent_(s,action.eventId,task.id);
     const oldStart = e.getStartTime();
-    if (oldStart.getTime()!==task.start) throw new Error('The linked event moved. Preview again.');
+    if (oldStart.getTime()!==task.start || (action.oldEnd!==undefined && e.getEndTime().getTime()!==action.oldEnd)) throw new Error('The linked event moved. Preview again.');
     e.setTime(start,end);
   } else {
     if (task.status==='scheduled') throw new Error('Scheduled task must move its own event.');

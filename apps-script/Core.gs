@@ -88,8 +88,22 @@ var FQ = (function () {
 
   function startTask(tasks, calendar, ctx) {
     if (tasks.some(t => t.status === 'working')) throw new Error('finish the active task first');
+    const selected = ctx.taskId ? indexById(tasks).get(ctx.taskId) : null;
+    if (ctx.taskId && !selected) return null;
+    if (selected && selected.status === 'scheduled' && selected.start <= ctx.now) {
+      const event = calendar.find(e=>e.id===selected.eventId && e.taskId===selected.id && e.kind==='task');
+      if (!event || event.allDay || event.start!==selected.start || event.end<=ctx.now) return null;
+      const others = calendar.filter(e=>e!==event);
+      const free = availability(ctx.now,Math.min(ctx.horizon,event.end+(ctx.buffer??10)*MIN),others,ctx.buffer,ctx.policy);
+      const budget = Math.min(free.minutes,Math.floor((event.end-ctx.now)/MIN));
+      const pick = rank(tasks.map(t=>t===selected?{...t,status:'open'}:t),
+        {...ctx,minutes:budget}).find(x=>x.task.id===selected.id);
+      if (!pick) return null;
+      return {action:{kind:'move',taskId:selected.id,eventId:event.id,oldEnd:event.end,
+        start:ctx.now,end:ctx.now+pick.minutes*MIN},replacement:null,reason:pick.reason};
+    }
     const free = availability(ctx.now,ctx.horizon,calendar,ctx.buffer,ctx.policy);
-    const first = rank(tasks,{...ctx,minutes:free.minutes})[0];
+    const first = rank(tasks,{...ctx,minutes:free.minutes}).find(x=>!selected || x.task.id===selected.id);
     if (!first) return null;
     const {task, minutes} = first;
     const action = {kind:'create',taskId:task.id,start:ctx.now,end:ctx.now+minutes*MIN};
@@ -97,7 +111,7 @@ var FQ = (function () {
     if (task.status === 'scheduled') {
       const old = calendar.find(e => e.id === task.eventId && e.taskId === task.id && e.kind === 'task');
       if (!old || old.start !== task.start || old.end <= old.start || old.start <= ctx.now) throw new Error('scheduled event changed');
-      action.kind = 'move'; action.eventId = old.id;
+      action.kind = 'move'; action.eventId = old.id; action.oldEnd = old.end;
       if (ctx.refill !== false) {
         // Plan only; this does not create anything. Skip overlaps including outside appointments.
         const busy = calendar.some(e => e.id !== old.id && e.kind !== 'work-window' &&
