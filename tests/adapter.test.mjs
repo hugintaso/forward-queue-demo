@@ -80,7 +80,7 @@ function harness({linked = false, answer = 'yes', changeOnConfirmation = false, 
     CacheService:{getUserCache:()=>({put:(k,v)=>cache.set(k,v),get:k=>cache.get(k),remove:k=>cache.delete(k)})},
     LockService:{getScriptLock:()=>({tryLock:()=>true,releaseLock(){}})},
   });
-  vm.runInContext(file('Core.gs')+'\n'+file('Code.gs')+'\n'+file('Mobile.gs'),ctx);
+  vm.runInContext(file('Core.gs')+'\n'+file('Code.gs')+'\n'+file('MobileServer.gs'),ctx);
   Object.assign(out,{rows,saved,prop,ctx,at,cache,run:(fn,...args)=>vm.runInContext(fn+'(...'+JSON.stringify(args)+')',ctx)});
   // Date cells need the same runtime Date constructor as the adapter.
   const makeDate = t=>vm.runInContext('new Date('+t.getTime()+')',ctx);
