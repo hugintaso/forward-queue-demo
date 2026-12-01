@@ -25,7 +25,12 @@ function harness({linked = false, answer = 'yes', changeOnConfirmation = false, 
   const slots = { getDataRange:()=>({getValues:()=>[['start','end','device'],[at(240),at(270),'any']]}) };
   const ss = { getId:()=>owner, getSpreadsheetTimeZone:()=>zone,
     getSheetByName:n=>({'FQ Dashboard':dash,'FQ Tasks':sheet,'FQ Slots':slots})[n]||null };
-  const prop = {val:'synthetic-id',getProperty(){return this.val;},setProperty(_k,v){this.val=v;}};
+  const props=new Map([['FQ_MOBILE_ENABLED','true'],['FQ_MOBILE_OWNER','owner@example.org'],['FQ_MOBILE_SHEET_ID',owner]]);
+  const prop = {val:'synthetic-id',getProperty(k){return k==='FQ_CONNECTED_ID'?this.val:props.get(k);},setProperty(k,v){if(k==='FQ_CONNECTED_ID')this.val=v;else props.set(k,v);}};
+  const cache=new Map();
+  let tokenCounter=0;
+  out.active='owner@example.org';
+  out.effective='owner@example.org';
   const saved = new Map();
   function newEvent(id,title,start,end,tags={}) {
     return {
@@ -65,15 +70,18 @@ function harness({linked = false, answer = 'yes', changeOnConfirmation = false, 
   class MockDate extends Date {constructor(...args){if (args.length) super(...args); else super(out.clock);}}
   const ctx=vm.createContext({
     Date:MockDate,
-    Utilities:{formatDate(date,__,format){return format==='yyyy-MM-dd'?'2030-03-12':format==='HH:mm'?date.toISOString().slice(11,16):'2030-03-12 14:00';}},
-    Session:{getScriptTimeZone:()=>zone},
-    SpreadsheetApp:{getActiveSpreadsheet:()=>ss,getUi:()=>ui},
+    Utilities:{getUuid:()=>('12345678-1234-1234-1234-'+String(++tokenCounter).padStart(12,'0')),
+      formatDate(date,__,format){return format==='yyyy-MM-dd'?'2030-03-12':format==='HH:mm'?date.toISOString().slice(11,16):'2030-03-12 14:00';}},
+    Session:{getScriptTimeZone:()=>zone,getActiveUser:()=>({getEmail:()=>out.active}),
+      getEffectiveUser:()=>({getEmail:()=>out.effective})},
+    SpreadsheetApp:{getActiveSpreadsheet:()=>ss,getUi:()=>ui,openById:id=>{assert.equal(id,owner);return ss;}},
     CalendarApp:{getCalendarById:()=>cal,getDefaultCalendar:()=>({getId:()=>primary?'synthetic-id':'synthetic-primary'})},
-    PropertiesService:{getDocumentProperties:()=>prop},
-    LockService:{getDocumentLock:()=>({tryLock:()=>true,releaseLock(){}})},
+    PropertiesService:{getScriptProperties:()=>prop},
+    CacheService:{getUserCache:()=>({put:(k,v)=>cache.set(k,v),get:k=>cache.get(k),remove:k=>cache.delete(k)})},
+    LockService:{getScriptLock:()=>({tryLock:()=>true,releaseLock(){}})},
   });
-  vm.runInContext(file('Core.gs')+'\n'+file('Code.gs'),ctx);
-  Object.assign(out,{rows,saved,prop,ctx,at,run:fn=>vm.runInContext(fn+'()',ctx)});
+  vm.runInContext(file('Core.gs')+'\n'+file('Code.gs')+'\n'+file('Mobile.gs'),ctx);
+  Object.assign(out,{rows,saved,prop,ctx,at,cache,run:(fn,...args)=>vm.runInContext(fn+'(...'+JSON.stringify(args)+')',ctx)});
   // Date cells need the same runtime Date constructor as the adapter.
   const makeDate = t=>vm.runInContext('new Date('+t.getTime()+')',ctx);
   if(linked) rows[1][13]=makeDate(at(120));
@@ -251,4 +259,55 @@ test('refill is optional and invalid window configuration is rejected without wr
     assert.throws(()=>bad.run('fqStart'),/work policy/);
     assert.equal(bad.writes.length,0);
   }
+});
+
+test('mobile endpoints fail closed when disabled, unknown identity, or executed as another account',()=>{
+  const h=harness({linked:true});
+  h.prop.setProperty('FQ_MOBILE_ENABLED','false');
+  assert.throws(()=>h.run('fqMobileLoad'),/not enabled/);
+  h.prop.setProperty('FQ_MOBILE_ENABLED','true');
+  h.active='';
+  assert.throws(()=>h.run('fqMobilePreview','today','DEMO-A'),/restricted/);
+  h.active='owner@example.org';h.effective='other@example.org';
+  assert.throws(()=>h.run('fqMobileCommit','12345678-1234-1234-1234-000000000001'),/restricted/);
+  assert.deepEqual(h.writes,[]);
+});
+
+test('mobile timeline is read-only, preview is read-only, and confirmation is single-use',()=>{
+  const h=harness({linked:true});
+  const data=h.run('fqMobileLoad');
+  assert.equal(data.events.find(e=>e.title==='予約済み').canStart,true);
+  assert.equal(data.events.find(e=>e.title==='手動予定').canStart,false);
+  assert.doesNotMatch(JSON.stringify(data),/synthetic-id|synthetic-sheet|alpha/);
+  const p=h.run('fqMobilePreview','today','DEMO-A');
+  assert.match(p.message,/着手: DEMO-A/);
+  assert.deepEqual(h.writes,[]);
+  assert.equal(h.run('fqMobileCommit',p.token).applied,true);
+  assert.equal(h.rows[1][3],'working');
+  assert.throws(()=>h.run('fqMobileCommit',p.token),/expired/);
+});
+
+test('mobile commit rejects changed linked time and cannot be replayed after refusal',()=>{
+  const h=harness({linked:true});
+  const p=h.run('fqMobilePreview','today','DEMO-A');
+  h.saved.get('alpha').setTime(h.at(120),h.at(160));
+  assert.throws(()=>h.run('fqMobileCommit',p.token),/State changed/);
+  assert.throws(()=>h.run('fqMobileCommit',p.token),/expired/);
+  assert.equal(h.rows[1][3],'scheduled');
+  assert.deepEqual(h.writes,[['move','alpha']]);
+});
+
+test('mobile pause, resume and finish accumulate elapsed time and release only prerequisites',()=>{
+  const h=harness({linked:true});
+  h.rows[1][8]=true;
+  const apply=(kind)=>h.run('fqMobileCommit',h.run('fqMobilePreview',kind,'DEMO-A').token);
+  apply('today');
+  h.clock=h.at(6).getTime();apply('pause');
+  assert.deepEqual(Array.from(h.run('fqMobileLoad').resume,v=>v.actual),[6]);
+  assert.equal(h.rows[2][3],'prerequisite');
+  h.clock=h.at(8).getTime();apply('resume');
+  h.clock=h.at(17).getTime();apply('finish');
+  assert.equal(h.rows[1][7],15);
+  assert.equal(h.rows[2][3],'open');
+  assert.equal(h.rows[3][3],'external');
 });

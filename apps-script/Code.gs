@@ -65,7 +65,7 @@ function fqConnect() {
   if (!cal || cal.getName() !== FQ_CALENDAR || !cal.isOwnedByMe() || before === CalendarApp.getDefaultCalendar().getId()) {
     throw new Error('Only a self-owned secondary sandbox calendar can be connected.');
   }
-  PropertiesService.getDocumentProperties().setProperty('FQ_CONNECTED_ID',before);
+  PropertiesService.getScriptProperties().setProperty('FQ_CONNECTED_ID',before);
   SpreadsheetApp.getUi().alert('専用カレンダーを確認しました。イベントは作成していません。');
 }
 
@@ -123,8 +123,7 @@ function fqResumeSegment() {
 function fqStart() {
   fqStartChecked_(null,null);
 }
-function fqStartChecked_(choice,mode) {
-  function plan(s) {
+function fqPlanStart_(s,choice,mode) {
     const args=fqStartInput_(s);
     if (choice) {
       const task=s.tasks.find(t=>t.id===choice.id);
@@ -136,41 +135,52 @@ function fqStartChecked_(choice,mode) {
       args[2].taskId=choice.id;
     }
     return FQ.startTask(...args);
-  }
-  const source = fqSnapshot_(), before = plan(source);
+}
+function fqStartSignature_(p) {
+  return p && JSON.stringify([p.action.kind,p.action.taskId,p.action.eventId,p.action.oldEnd,
+    p.action.end-p.action.start,p.replacement?.taskId,p.replacement?.start,p.replacement?.end]);
+}
+function fqApplyStart_(s,after) {
+  fqApplyAssignment_(s,after.action,'working');
+  if (after.replacement) fqApplyAssignment_(s,after.replacement,'scheduled');
+}
+function fqStartChecked_(choice,mode) {
+  const source = fqSnapshot_(), before = fqPlanStart_(source,choice,mode);
   if (!before) return SpreadsheetApp.getUi().alert('現在の条件に合うタスクがありません。');
   if (!fqConfirm_('採用: ' + before.action.taskId + ' / ' + before.reason +
       (before.replacement ? '\n元枠の補充: ' + before.replacement.taskId : ''))) return;
   fqWithLock_(() => {
     const s = fqSnapshot_();
-    const after = plan(s);
-    const signature = p=>p && JSON.stringify([p.action.kind,p.action.taskId,p.action.eventId,
-      p.action.oldEnd,p.action.end-p.action.start,p.replacement?.taskId,p.replacement?.start,p.replacement?.end]);
-    if (source.cal.getId()!==s.cal.getId() || signature(before) !== signature(after)) throw new Error('Candidate changed. Preview again.');
-    fqApplyAssignment_(s,after.action,'working');
-    if (after.replacement) fqApplyAssignment_(s,after.replacement,'scheduled');
+    const after = fqPlanStart_(s,choice,mode);
+    if (source.cal.getId()!==s.cal.getId() || fqStartSignature_(before) !== fqStartSignature_(after)) throw new Error('Candidate changed. Preview again.');
+    fqApplyStart_(s,after);
   });
 }
 function fqFinish() { fqComplete_(true); }
 function fqPauseSegment() { fqComplete_(false); }
 
+function fqWorkingSignature_(s,done) {
+  const working=s.tasks.filter(t=>t.status==='working');
+  if (working.length!==1) throw new Error('Exactly one working task is required.');
+  const task=working[0];
+  if (!done && !task.split) throw new Error('Only split tasks can be paused.');
+  const e=fqOwnedEvent_(s,task.eventId,task.id);
+  return JSON.stringify([task.id,task.eventId,task.actual,task.title,e.getStartTime().getTime(),e.getEndTime().getTime()]);
+}
 function fqComplete_(done) {
-  const before = fqSnapshot_(), initial = before.tasks.filter(t=>t.status==='working');
-  if (initial.length!==1) throw new Error('Exactly one working task is required.');
-  const starting = fqOwnedEvent_(before,initial[0].eventId,initial[0].id);
-  const span = [starting.getStartTime().getTime(),starting.getEndTime().getTime()];
+  const before=fqSnapshot_(), signature=fqWorkingSignature_(before,done);
   if (!fqConfirm_(done ? '作業を完了し、後続の前工程待ちを判定します。' : '分割作業の実績のみ記録します。')) return;
   fqWithLock_(() => {
     const s = fqSnapshot_();
-    const working = s.tasks.filter(t=>t.status==='working');
-    if (working.length !== 1) throw new Error('Exactly one working task is required.');
-    const task = working[0];
-    const ev = fqOwnedEvent_(s,task.eventId,task.id);
-    if (before.cal.getId()!==s.cal.getId() || task.id!==initial[0].id ||
-        task.eventId!==initial[0].eventId || task.actual!==initial[0].actual ||
-        ev.getStartTime().getTime()!==span[0] || ev.getEndTime().getTime()!==span[1]) {
+    if (before.cal.getId()!==s.cal.getId() || fqWorkingSignature_(s,done)!==signature) {
       throw new Error('The working segment changed. Preview again.');
     }
+    fqApplyComplete_(s,done);
+  });
+}
+function fqApplyComplete_(s,done) {
+    const task=s.tasks.find(t=>t.status==='working');
+    const ev=fqOwnedEvent_(s,task.eventId,task.id);
     const start = ev.getStartTime();
     const end = new Date(s.now);
     if (end <= start) throw new Error('No elapsed time.');
@@ -189,7 +199,6 @@ function fqComplete_(done) {
       }
       sheet.getRange(row,4).setValue(t.status);
     });
-  });
 }
 function fqRest() {
   if (!fqConfirm_('設定した上限の範囲で、専用カレンダーの空き枠に休憩を記録します。')) return;
@@ -246,7 +255,7 @@ function fqMonthlyPlan_(s) {
 }
 
 function fqWithLock_(work) {
-  const lock = LockService.getDocumentLock();
+  const lock = LockService.getScriptLock();
   if (!lock || !lock.tryLock(5000)) throw new Error('Another operation is running.');
   try { return work(); } finally { lock.releaseLock(); }
 }
@@ -266,13 +275,12 @@ function fqSummary_(s) {
     (rest.minutes ? '\n休憩候補: '+rest.minutes+'分' : '');
 }
 
-function fqSnapshot_() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+function fqSnapshot_(ss = SpreadsheetApp.getActiveSpreadsheet()) {
   const dash = ss.getSheetByName(FQ_DASHBOARD);
   const sheet = ss.getSheetByName(FQ_TASKS);
   if (!sheet || !dash) throw new Error('Run sample setup first.');
   const calId = String(dash.getRange('B1').getValue()).trim();
-  if (!calId || calId !== PropertiesService.getDocumentProperties().getProperty('FQ_CONNECTED_ID')) throw new Error('Connect the dedicated sandbox calendar first.');
+  if (!calId || calId !== (PropertiesService.getScriptProperties().getProperty('FQ_CONNECTED_ID'))) throw new Error('Connect the dedicated sandbox calendar first.');
   const cal = CalendarApp.getCalendarById(calId);
   if (!cal || !cal.isOwnedByMe() || cal.getName()!==FQ_CALENDAR || calId===CalendarApp.getDefaultCalendar().getId()) throw new Error('Unsafe calendar.');
   const policy = fqReadPolicy_(dash);

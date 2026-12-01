@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body{font:16px/1.6 system-ui,sans-serif;margin:auto;max-width:540px;padding:1rem;color:#13232f;background:#f6f8fa}
+    section{background:white;padding:1rem;margin:1rem 0;border-radius:14px} h2{font-size:1.1rem}
+    button{font:inherit;min-height:44px;padding:.4rem .9rem;margin:.25rem;border:1px solid #146457;border-radius:8px;background:white;color:#11574c}
+    button:disabled{opacity:.5} article{padding:.6rem 0;border-top:1px solid #e1e7ed}
+    #message,#summary,#details{white-space:pre-line} dialog{width:min(420px,80vw);border:0;border-radius:14px}
+  </style>
+</head>
+<body>
+<main>
+  <h1>前倒しキュー</h1>
+  <p id="day"></p><button id="reload" type="button">更新</button>
+  <p id="message" role="status" aria-live="polite"></p>
+  <section><h2>いま使える時間</h2><p id="summary"></p></section>
+  <section><h2>作業中</h2><div id="working"></div></section>
+  <section><h2>今日の予定</h2><div id="events"></div></section>
+  <section><h2>中断した作業</h2><div id="resume"></div></section>
+</main>
+<dialog id="confirm"><h2>変更内容を確認</h2><p id="details"></p><button id="cancel" type="button">戻る</button><button id="apply" type="button">実行</button></dialog>
+<script>
+(() => {
+  const el=id=>document.getElementById(id);
+  const msg=text=>{el('message').textContent=text;};
+  let busy=false, token=null;
+  function lock(on) {
+    busy=on;
+    document.querySelectorAll('main button').forEach(x=>{x.disabled=on;});
+  }
+  function fail() {
+    clear(); lock(false);
+    document.querySelectorAll('article button').forEach(x=>{x.disabled=true;});
+    msg('処理できませんでした。状態が変わったか、一部の変更が反映された可能性があります。「更新」で現在の状態を確認してください。');
+  }
+  function clear() {
+    token=null;
+    if (el('confirm').open) el('confirm').close();
+  }
+  function button(label,kind,id) {
+    const b=document.createElement('button');b.type='button';b.textContent=label;
+    b.addEventListener('click',()=>{
+      if(busy || el('confirm').open) return;
+      lock(true); msg('変更内容を確認しています…');
+      google.script.run.withFailureHandler(fail).withSuccessHandler(p=>{
+        lock(false); token=p.token; el('details').textContent=p.message; msg(''); el('confirm').showModal();
+      }).fqMobilePreview(kind,id);
+    });
+    return b;
+  }
+  function list(id,items,empty,render) {
+    const target=el(id);target.replaceChildren();
+    if (!items.length) {target.textContent=empty; return;}
+    for (const item of items) {
+      const row=document.createElement('article'); render(row,item); target.append(row);
+    }
+  }
+  function load(success='') {
+    lock(true); msg('読み込み中…');
+    google.script.run.withFailureHandler(fail).withSuccessHandler(s=>{
+      el('day').textContent=s.day;el('summary').textContent=s.summary;
+      list('events',s.events,'予定はありません。',(r,e)=>{
+        r.textContent=e.when+' '+e.title+(e.status?' ['+e.status+']':'');
+        if(e.canStart) r.append(button('着手','today',e.taskId));
+      });
+      list('working',s.working,'作業中のタスクはありません。',(r,t)=>{
+        r.textContent=t.title;r.append(button('完了','finish',t.id));
+        if(t.split) r.append(button('中断','pause',t.id));
+      });
+      list('resume',s.resume,'中断した作業はありません。',(r,t)=>{
+        r.textContent=t.title+'（実績 '+t.actual+'分）';r.append(button('再開','resume',t.id));
+      });
+      lock(false);msg(success);
+    }).fqMobileLoad();
+  }
+  el('reload').addEventListener('click',()=>{if(!busy)load();});
+  el('cancel').addEventListener('click',clear);
+  el('confirm').addEventListener('cancel',()=>{token=null;});
+  el('apply').addEventListener('click',()=>{
+    if (!token || busy) return;
+    const current=token;clear();lock(true);msg('反映しています…');
+    google.script.run.withFailureHandler(fail).withSuccessHandler(()=>load('反映しました。')).fqMobileCommit(current);
+  });
+  load();
+})();
+</script>
+</body>
+</html>
