@@ -16,6 +16,8 @@
 
 ## ローカルで再現
 
+2026-12-01 に、[公開コミット `99ea6b9`](https://github.com/hugintaso/forward-queue-demo/tree/99ea6b995966906fb0130286eda33c4430f9ae47) を Windows に新規クローンし、PowerShell と Node.js v26.13.0 で確認しました。テストは 41 件すべて合格。リプレイでは、架空の予定を前倒しし、空いた元枠を別の作業で補充できました。`node build.mjs` でブラウザデモを生成し直しても、追跡対象のファイルに差分はありませんでした。
+
 ```sh
 node --test queue.test.mjs tests/*.test.mjs
 node examples/replay.mjs
