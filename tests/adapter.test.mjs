@@ -42,20 +42,26 @@ function harness({linked = false, answer = 'yes', changeOnConfirmation = false, 
   const cal = { getId:()=> 'synthetic-id', getName:()=> 'FQ Portfolio Sandbox', isOwnedByMe:()=>owned,
     getTimeZone:()=>zone,getEventById:id=>saved.get(id)||null,
     getEvents:(a,b)=>[...saved.values()].filter(e=>e.getStartTime()<b && a<e.getEndTime()),
+    getEventsForDay:d=>{
+      let a=new Date(d);a.setHours(0,0,0,0);
+      let b=new Date(a);b.setDate(b.getDate()+1);
+      return cal.getEvents(a,b);
+    },
     createEvent(title,a,b){
       const id='generated-'+saved.size, e=newEvent(id,title,a,b);
       saved.set(id,e);out.writes.push(['create',id]);return e;
     }
   };
-  const ui = {ButtonSet:{YES_NO:'yes-no'},Button:{YES:'yes'},alert(...params){
+  const ui = {ButtonSet:{YES_NO:'yes-no',OK:'ok'},Button:{YES:'yes'},alert(...params){
     out.msgs.push(params[0]);
+    out.lastDialog=params;
     if(params.length===3 && changeOnConfirmation) saved.set('new',newEvent('new','新しい予定',at(-1),at(10)));
     return answer;
   }};
   class MockDate extends Date {constructor(...args){if (args.length) super(...args); else super(out.clock);}}
   const ctx=vm.createContext({
     Date:MockDate,
-    Utilities:{formatDate(_,__,format){return format==='yyyy-MM-dd'?'2030-03-12':'2030-03-12 14:00';}},
+    Utilities:{formatDate(date,__,format){return format==='yyyy-MM-dd'?'2030-03-12':format==='HH:mm'?date.toISOString().slice(11,16):'2030-03-12 14:00';}},
     Session:{getScriptTimeZone:()=>zone},
     SpreadsheetApp:{getActiveSpreadsheet:()=>ss,getUi:()=>ui},
     CalendarApp:{getCalendarById:()=>cal,getDefaultCalendar:()=>({getId:()=>primary?'synthetic-id':'synthetic-primary'})},
@@ -77,6 +83,16 @@ test('preview and declined action do not mutate sheets or events',()=>{
   assert.equal(h.writes.length,0);
   assert.equal(h.rows[1][3],'open');
   assert.match(h.msgs[0],/30分/);
+});
+
+test('daily timeline reads only the dedicated calendar and resolves status by the linked event',()=>{
+  const h=harness({linked:true});
+  h.run('fqTodayTimeline');
+  assert.equal(h.writes.length,0);
+  assert.match(h.lastDialog[1],/10:50–11:00 手動予定\n12:00–12:30 予約済み \[scheduled\]/);
+  h.rows[1][12]='different-event';
+  h.run('fqTodayTimeline');
+  assert.doesNotMatch(h.lastDialog[1],/scheduled/);
 });
 
 test('existing primary or non-owned calendar fails closed',()=>{

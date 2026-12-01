@@ -12,6 +12,7 @@ function onOpen() {
     .addItem('架空のサンプルを用意', 'fqSeed')
     .addItem('専用カレンダーを接続', 'fqConnect')
     .addSeparator().addItem('次の候補をプレビュー', 'fqPreview')
+    .addItem('今日の予定とタスクの状態を確認', 'fqTodayTimeline')
     .addItem('候補を着手・前倒し', 'fqStart')
     .addItem('作業を完了', 'fqFinish')
     .addItem('分割作業を中断', 'fqPauseSegment')
@@ -71,6 +72,22 @@ function fqPreview() {
   const s = fqSnapshot_();
   const query = fqSummary_(s);
   SpreadsheetApp.getUi().alert(query);
+}
+function fqTodayTimeline() {
+  const s = fqSnapshot_();
+  const states = new Map(s.tasks.map(task=>[task.id,task]));
+  const rows = s.cal.getEventsForDay(new Date(s.now)).map(raw=>{
+    const event = fqEvent_(raw,s.owner,s.policy);
+    const task = states.get(event.taskId);
+    const linked = task && task.eventId === event.id;
+    const title = String(raw.getTitle()).replace(/[\r\n\t]+/g,' ').slice(0,120);
+    return {...event,title,status:linked ? task.status : null};
+  }).sort((a,b)=>Number(b.allDay)-Number(a.allDay) || a.start-b.start || a.end-b.end || a.id.localeCompare(b.id));
+  const format = time=>Utilities.formatDate(new Date(time),s.zone,'HH:mm');
+  const lines = rows.slice(0,50).map(e=>(e.allDay?'終日':format(e.start)+'–'+format(e.end))+
+    ' '+e.title+(e.status?' ['+e.status+']':''));
+  if (rows.length>50) lines.push('ほか '+(rows.length-50)+' 件');
+  SpreadsheetApp.getUi().alert('今日の予定 '+s.today,lines.join('\n')||'予定はありません。',SpreadsheetApp.getUi().ButtonSet.OK);
 }
 function fqStart() {
   const before = FQ.startTask(...fqStartInput_(fqSnapshot_()));
