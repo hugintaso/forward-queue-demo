@@ -8,7 +8,7 @@ const FQ_OWNER_TAG = 'forward-queue-owner';
 const FQ_TASK_TAG = 'forward-queue-task';
 
 function onOpen() {
-  SpreadsheetApp.getUi().createMenu('前倒しキュー（検証用）')
+  const menu=SpreadsheetApp.getUi().createMenu('前倒しキュー（検証用）')
     .addItem('架空のサンプルを用意', 'fqSeed')
     .addItem('専用カレンダーを接続', 'fqConnect')
     .addSeparator().addItem('次の候補をプレビュー', 'fqPreview')
@@ -21,8 +21,12 @@ function onOpen() {
     .addItem('休憩を記録', 'fqRest')
     .addItem('月間配置プレビュー', 'fqMonthlyPreview')
     .addItem('月間配置を適用', 'fqMonthlyApply')
-    .addItem('架空の月次ルールからタスクを生成', 'fqGenerateSampleRecurring')
-    .addToUi();
+    .addItem('架空の月次ルールからタスクを生成', 'fqGenerateSampleRecurring');
+  if (typeof fqInitProjectFrames==='function') menu.addSeparator()
+    .addItem('プロジェクト枠の設定シートを作成', 'fqInitProjectFrames')
+    .addItem('プロジェクト枠の一括作成をプレビュー', 'fqPreviewProjectFrames')
+    .addItem('プロジェクト枠を一括作成', 'fqApplyProjectFrames');
+  menu.addToUi();
 }
 
 function fqSeed() {
