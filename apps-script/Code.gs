@@ -6,16 +6,21 @@ const FQ_SLOT_HEADER = ['start','end','device'];
 const FQ_CALENDAR = 'FQ Portfolio Sandbox';
 const FQ_OWNER_TAG = 'forward-queue-owner';
 const FQ_TASK_TAG = 'forward-queue-task';
+const FQ_ALL_PROJECTS = '指定なし';
+const FQ_RECOVERY_DELAY = 60 * 60000;
 
 function onOpen() {
   const menu=SpreadsheetApp.getUi().createMenu('前倒しキュー（検証用）')
     .addItem('架空のサンプルを用意', 'fqSeed')
     .addItem('専用カレンダーを接続', 'fqConnect')
+    .addItem('PC版のプロジェクト選択欄を追加', 'fqSetupProjectFilter')
     .addSeparator().addItem('次の候補をプレビュー', 'fqPreview')
     .addItem('今日の予定とタスクの状態を確認', 'fqTodayTimeline')
     .addItem('今日の予定から着手する', 'fqStartFromToday')
     .addItem('候補を着手・前倒し', 'fqStart')
-    .addItem('作業を完了', 'fqFinish')
+    .addItem('本日期限・期限超過から着手', 'fqStartFromDue')
+    .addItem('作業中を完了（すぐ実行）', 'fqFinishNow')
+    .addItem('作業を完了（確認あり）', 'fqFinish')
     .addItem('分割作業を中断', 'fqPauseSegment')
     .addItem('中断した作業を再開', 'fqResumeSegment')
     .addItem('休憩を記録', 'fqRest')
@@ -40,7 +45,7 @@ function fqSeed() {
       ['DEMO-A','資料を送付','展示会','open','','high',15,0,false,'any','','','',null],
       ['DEMO-B','送付記録を整理','展示会','prerequisite','','normal',10,0,false,'any','DEMO-A','','',null],
       ['DEMO-C','回答を確認','展示会','external','','normal',10,0,false,'any','','','',null],
-      ['DEMO-D','展示リストを点検','展示会','open','','normal',60,0,true,'any','','','',null],
+      ['DEMO-D','展示リストを点検','広報','open','','normal',60,0,true,'any','','','',null],
     ];
     tasks.getRange(1,1,rows.length+1,FQ_HEADER.length).setValues([FQ_HEADER,...rows.map(r=>r.map(v=>v===null?'':v))]);
     const dashboard = ss.insertSheet(FQ_DASHBOARD);
@@ -56,7 +61,33 @@ function fqSeed() {
       ['休憩の上限（分）',10],
     ]);
     ss.insertSheet('FQ Slots').getRange('A1:C1').setValues([FQ_SLOT_HEADER]);
+    fqInstallProjectFilter_(dashboard);
   });
+}
+
+// B8 in this portable schema already configures devices. Keep it intact.
+function fqSetupProjectFilter() {
+  fqWithLock_(() => {
+    const ss = SpreadsheetApp.getActiveSpreadsheet(), dash = ss.getSheetByName(FQ_DASHBOARD);
+    if (!dash || !ss.getSheetByName(FQ_TASKS)) throw new Error('Run sample setup first.');
+    fqInstallProjectFilter_(dash);
+  });
+}
+function fqInstallProjectFilter_(dash) {
+  const row = dash.getRange('A10:B10'), [label, current] = row.getValues()[0];
+  const source = dash.getRange('D2:D');
+  if (label === 'プロジェクト指定（次の候補のみ）') return;
+  if (label !== '' || current !== '' || !source.isBlank()) throw new Error('Expected empty A10:B10 and D2:D.');
+  dash.getRange('D2').setFormula('={"指定なし";IFERROR(SORT(UNIQUE(FILTER(\'FQ Tasks\'!C2:C,\'FQ Tasks\'!C2:C<>"",\'FQ Tasks\'!C2:C<>"指定なし"))),"")}');
+  dash.getRange('B10').setDataValidation(SpreadsheetApp.newDataValidation()
+    .requireValueInRange(source,true).setAllowInvalid(false).build());
+  row.setValues([['プロジェクト指定（次の候補のみ）',FQ_ALL_PROJECTS]]);
+}
+function fqProjectFilter_(s) {
+  const value = String(s.ss.getSheetByName(FQ_DASHBOARD).getRange('B10').getValue());
+  if (!value || value === FQ_ALL_PROJECTS) return null;
+  if (!s.tasks.some(t=>t.project===value)) throw new Error('Select a current project or 指定なし.');
+  return value;
 }
 
 function fqConnect() {
@@ -73,10 +104,10 @@ function fqConnect() {
   SpreadsheetApp.getUi().alert('専用カレンダーを確認しました。イベントは作成していません。');
 }
 
-/* Menus interact only on a deliberate click; no installed triggers or web endpoint. */
+/* Menus run on a deliberate click. The optional clock handler is never installed by code. */
 function fqPreview() {
   const s = fqSnapshot_();
-  const query = fqSummary_(s);
+  const query = fqSummary_(s,fqProjectFilter_(s));
   SpreadsheetApp.getUi().alert(query);
 }
 function fqTodayRows_(s) {
@@ -124,14 +155,44 @@ function fqResumeSegment() {
   const choice = fqChooseRow_('中断した作業を再開',options);
   if (choice) fqStartChecked_(choice,'resume');
 }
+function fqDueRows_(s) {
+  return s.tasks.filter(t=>t.status!=='done' && t.due && t.due<=s.today)
+    .sort((a,b)=>a.due.localeCompare(b.due) || a.id.localeCompare(b.id));
+}
+function fqStartFromDue() {
+  const s = fqSnapshot_(), due = fqDueRows_(s), busy = s.tasks.some(t=>t.status==='working');
+  const rows = due.slice(0,50).map(t=>{
+    let canStart = false;
+    if (!busy) {
+      try { canStart = !!fqPlanStart_(s,{id:t.id,due:t.due},'due'); }
+      catch (e) { if (e.message!=='scheduled event changed') throw e; }
+    }
+    const label = (t.due<s.today?'超過':'本日')+' '+t.due+' '+t.title+' ['+t.project+']';
+    return {id:t.id,due:t.due,label,canStart};
+  });
+  const ui = SpreadsheetApp.getUi();
+  if (!rows.length) return ui.alert('本日期限・期限超過の未完了タスクはありません。');
+  const shown = rows, option = shown.filter(r=>r.canStart);
+  if (!option.length) return ui.alert('本日期限・期限超過',
+    shown.map(r=>r.label+'（着手不可）').join('\n')+(due.length>50?'\nほか '+(due.length-50)+' 件':''),ui.ButtonSet.OK);
+  const lines = shown.map(r=>(r.canStart?(option.indexOf(r)+1)+'. ':'')+r.label+(r.canStart?'':'（着手不可）'));
+  const result = ui.prompt('本日期限・期限超過',lines.join('\n')+
+    (due.length>50?'\nほか '+(due.length-50)+' 件':'')+'\n\n着手する番号を入力してください。',ui.ButtonSet.OK_CANCEL);
+  if (result.getSelectedButton()!==ui.Button.OK) return;
+  const input = result.getResponseText().trim();
+  if (!/^[1-9][0-9]?$/.test(input) || !option[Number(input)-1]) throw new Error('Choose a displayed number.');
+  fqStartChecked_(option[Number(input)-1],'due');
+}
 function fqStart() {
-  fqStartChecked_(null,null);
+  fqStartChecked_(null,'next');
 }
 function fqPlanStart_(s,choice,mode) {
     const args=fqStartInput_(s);
+    if (mode==='next') args[2].project=fqProjectFilter_(s);
     if (choice) {
       const task=s.tasks.find(t=>t.id===choice.id);
       if (!task) return null;
+      if (mode==='due' && (!task.due || task.due!==choice.due || task.due>s.today)) return null;
       if (mode==='today' && (s.today!==choice.day || task.eventId!==choice.eventId ||
           !fqTodayRows_(s).some(e=>e.id===choice.eventId && e.taskId===choice.id &&
             e.status==='scheduled' && e.start===choice.start && e.end===choice.end))) return null;
@@ -149,15 +210,23 @@ function fqApplyStart_(s,after) {
   if (after.replacement) fqApplyAssignment_(s,after.replacement,'scheduled');
 }
 function fqStartChecked_(choice,mode) {
-  const source = fqSnapshot_(), before = fqPlanStart_(source,choice,mode);
+  const source = fqSnapshot_(), project = mode==='next' ? fqProjectFilter_(source) : null;
+  const before = fqPlanStart_(source,choice,mode);
   if (!before) return SpreadsheetApp.getUi().alert('現在の条件に合うタスクがありません。');
   if (!fqConfirm_('採用: ' + before.action.taskId + ' / ' + before.reason +
       (before.replacement ? '\n元枠の補充: ' + before.replacement.taskId : ''))) return;
   fqWithLock_(() => {
     const s = fqSnapshot_();
     const after = fqPlanStart_(s,choice,mode);
-    if (source.cal.getId()!==s.cal.getId() || fqStartSignature_(before) !== fqStartSignature_(after)) throw new Error('Candidate changed. Preview again.');
+    if (source.cal.getId()!==s.cal.getId() || (mode==='next' && project!==fqProjectFilter_(s)) || fqStartSignature_(before) !== fqStartSignature_(after)) throw new Error('Candidate changed. Preview again.');
     fqApplyStart_(s,after);
+  });
+}
+function fqFinishNow() {
+  fqWithLock_(() => {
+    const s = fqSnapshot_();
+    fqWorkingSignature_(s,true);
+    fqApplyComplete_(s,true);
   });
 }
 function fqFinish() { fqComplete_(true); }
@@ -203,6 +272,35 @@ function fqApplyComplete_(s,done) {
       }
       sheet.getRange(row,4).setValue(t.status);
     });
+}
+// Optional clock trigger, configured explicitly in the Apps Script editor.
+function fqRecoverForgottenCompletion() {
+  return fqWithLock_(() => {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (!ss) throw new Error('A bound Forward Queue spreadsheet is required.');
+    const dash = ss.getSheetByName(FQ_DASHBOARD);
+    if (!dash || dash.getRange('B11').getValue()!==true) return false;
+    const s = fqSnapshot_(ss), working = s.tasks.filter(t=>t.status==='working');
+    if (working.length!==1) return false;
+    const task = working[0], ev = task.eventId && s.cal.getEventById(task.eventId);
+    if (!ev || ev.getId()!==task.eventId || ev.getTag(FQ_OWNER_TAG)!==s.owner ||
+        ev.getTag(FQ_TASK_TAG)!==task.id || ev.isRecurringEvent() || ev.isAllDayEvent()) return false;
+    const start = ev.getStartTime().getTime(), end = ev.getEndTime().getTime();
+    if (!Number.isFinite(task.start) || !Number.isFinite(start) || !Number.isFinite(end) ||
+        Math.floor(task.start/1000)!==Math.floor(start/1000) || end<=start || s.now-end<FQ_RECOVERY_DELAY) return false;
+    const next = FQ.finishTask(s.tasks,task.id,Math.floor((end-start)/60000),true);
+    const completed = next.find(t=>t.id===task.id);
+    // Change state, actual time, and linkage together; retries cannot add time twice.
+    const row = s.sheet.getRange(task.row,4,1,11), values = row.getValues()[0];
+    const formulas = row.getFormulas()[0];
+    const preserved = values.map((v,i)=>formulas[i] || (typeof v==='string' && v.startsWith('=') ? "'"+v : v));
+    preserved[0]=completed.status; preserved[4]=completed.actual; preserved[9]=''; preserved[10]='';
+    row.setValues([preserved]);
+    next.forEach((t,i)=>{
+      if (t.id!==task.id && t!==s.tasks[i]) s.sheet.getRange(t.row,4).setValue(t.status);
+    });
+    return true;
+  });
 }
 function fqRest() {
   if (!fqConfirm_('設定した上限の範囲で、専用カレンダーの空き枠に休憩を記録します。')) return;
@@ -270,10 +368,10 @@ function fqConfirm_(message) {
 function fqStartInput_(s) {
   return [s.tasks,s.events,{now:s.now,today:s.today,horizon:s.horizon,device:s.device,buffer:s.policy.buffer,policy:s.policy,refill:s.policy.refill}];
 }
-function fqSummary_(s) {
+function fqSummary_(s,project = null) {
   const free = FQ.availability(s.now,s.horizon,s.events,s.policy.buffer,s.policy);
   const first = s.tasks.some(t=>t.status==='working') ? null :
-    FQ.rank(s.tasks,{...s,minutes:free.minutes,now:s.now})[0];
+    FQ.rank(s.tasks,{...s,minutes:free.minutes,now:s.now,project})[0];
   const rest = FQ.breakSuggestion({now:s.now,events:s.events,minutes:free.minutes,hasCandidate:!!first,maxRest:s.policy.maxRest});
   return '使える時間: '+free.minutes+'分\n'+(first ? first.task.title+' / '+first.reason : '候補なし')+
     (rest.minutes ? '\n休憩候補: '+rest.minutes+'分' : '');

@@ -51,11 +51,11 @@ var FQ = (function () {
     return task.split && budget >= 5 ? Math.min(remaining, budget) : (remaining <= budget ? remaining : 0);
   }
 
-  function rank(tasks, {today, device, minutes, now, exclude = []}) {
+  function rank(tasks, {today, device, minutes, now, exclude = [], project = null}) {
     const index = indexById(tasks);
     const omitted = new Set(exclude);
     return tasks.flatMap(task => {
-      if (!['open','scheduled','prerequisite'].includes(task.status) || omitted.has(task.id) ||
+      if ((project!==null && task.project!==project) || !['open','scheduled','prerequisite'].includes(task.status) || omitted.has(task.id) ||
           activePause(task, today) || !prerequisitesMet(task,index) ||
           (task.status === 'prerequisite' && !(task.after||[]).length) ||
           !(task.device === 'any' || task.device === device)) return [];
@@ -118,7 +118,7 @@ var FQ = (function () {
           e.kind !== 'transparent' && !e.allDay && e.start < old.end && e.end > old.start);
         if (!busy) {
           const fit = rank(tasks.filter(t=>t.status !== 'scheduled' || t.id === task.id),
-            {...ctx,minutes:Math.floor((old.end-old.start)/MIN),exclude:[task.id]})[0];
+            {...ctx,project:null,minutes:Math.floor((old.end-old.start)/MIN),exclude:[task.id]})[0];
           if (fit) replacement = {kind:'create',taskId:fit.task.id,start:old.start,end:old.start+fit.minutes*MIN};
         }
       }

@@ -16,6 +16,8 @@ function harness({linked = false, answer = 'yes', changeOnConfirmation = false, 
   const rows=[inbox,make('DEMO-A',linked?'scheduled':'open','',linked?{eventId:'alpha',start:at(120)}:{}),
     make('DEMO-B','prerequisite','DEMO-A'), make('DEMO-C','external'), make('DEMO-D','open','',{split:true})];
   const cells = (row, col, size=1)=>({
+    getValues:()=>[rows[row-1].slice(col-1,col-1+size)],
+    getFormulas:()=>[Array(size).fill('')],
     setValue(v){rows[row-1][col-1]=v;out.writes.push(['set',row,col]);return this;},
     setValues(v){for(let i=0;i<size;i++) rows[row-1][col+i-1]=v[0][i];out.writes.push(['set-many',row,col]);return this;},
     clearContent(){for(let i=0;i<size;i++) rows[row-1][col+i-1]='';out.writes.push(['clear',row,col]);return this;},
@@ -310,4 +312,135 @@ test('mobile pause, resume and finish accumulate elapsed time and release only p
   assert.equal(h.rows[1][7],15);
   assert.equal(h.rows[2][3],'open');
   assert.equal(h.rows[3][3],'external');
+});
+
+test('PC project filter changes the next recommendation, and clearing restores the ordinary order',()=>{
+  const settings={B10:'展示会'}, h=harness({settings});
+  h.rows[1][2]='別案件';
+  h.run('fqPreview');
+  assert.match(h.msgs.at(-1),/DEMO-D/);
+  settings.B10='指定なし';
+  h.run('fqPreview');
+  assert.match(h.msgs.at(-1),/DEMO-A/);
+  settings.B10='展示会';
+  h.run('fqStart');
+  assert.equal(h.rows[4][3],'working');
+  assert.equal(h.rows[1][3],'open');
+});
+
+test('PC project changes after confirmation cannot switch the chosen action',()=>{
+  const settings={B10:'展示会'}, h=harness({settings});
+  h.rows[1][2]='別案件';
+  h.confirmHook=()=>{settings.B10='指定なし';};
+  assert.throws(()=>h.run('fqStart'),/Candidate changed/);
+  assert.equal(h.writes.length,0);
+});
+
+test('PC project scope does not remove other projects from filling a vacated slot',()=>{
+  const h=harness({linked:true,settings:{B10:'展示会'}});
+  h.rows[4][2]='別案件';
+  h.run('fqStart');
+  assert.equal(h.rows[1][3],'working');
+  assert.equal(h.rows[4][3],'scheduled');
+});
+
+test('deadline view lists overdue and today separately and only starts a displayed eligible task',()=>{
+  const h=harness({settings:{B10:'展示会'}});
+  h.rows[1][2]='別案件'; h.rows[1][4]='2030-03-11';
+  h.rows[2][4]='2030-03-12';
+  h.rows[3][4]='2030-03-13';
+  h.run('fqStartFromDue');
+  assert.match(h.lastPrompt[1],/1\. 超過 2030-03-11 DEMO-A/);
+  assert.match(h.lastPrompt[1],/本日 2030-03-12 DEMO-B.*着手不可/);
+  assert.doesNotMatch(h.lastPrompt[1],/DEMO-C/);
+  assert.equal(h.rows[1][3],'working');
+  assert.equal(h.rows[2][3],'prerequisite');
+});
+
+test('deadline selection refuses a deadline changed before writing',()=>{
+  const h=harness();
+  h.rows[1][4]='2030-03-11';
+  h.confirmHook=()=>{h.rows[1][4]='2030-03-13';};
+  assert.throws(()=>h.run('fqStartFromDue'),/Candidate changed/);
+  assert.equal(h.writes.length,0);
+});
+
+test('direct finish does not show the combined confirmation dialog',()=>{
+  const h=harness();
+  h.run('fqStart');
+  const prev=h.msgs.length;
+  h.clock=h.at(9).getTime();
+  h.run('fqFinishNow');
+  assert.equal(h.msgs.length,prev);
+  assert.equal(h.rows[1][3],'done');
+  assert.equal(h.rows[1][7],9);
+  assert.equal(h.rows[2][3],'open');
+  assert.equal(h.rows[3][3],'external');
+});
+
+test('clock recovery is opt-in, exact at 60 minutes, and does not move events or double count',()=>{
+  const settings={}, h=harness({settings});
+  h.run('fqStart');
+  const ev=h.saved.get(h.rows[1][12]);
+  const end=ev.getEndTime().getTime();
+  const writes=h.writes.length;
+  h.clock=end+60*60000;
+  assert.equal(h.run('fqRecoverForgottenCompletion'),false);
+  settings.B11=true;
+  h.clock-=1;
+  assert.equal(h.run('fqRecoverForgottenCompletion'),false);
+  h.clock+=1;
+  assert.equal(h.run('fqRecoverForgottenCompletion'),true);
+  assert.equal(h.rows[1][3],'done');
+  assert.equal(h.rows[1][7],15);
+  assert.equal(h.rows[1][12],'');
+  assert.equal(h.rows[1][13],'');
+  assert.equal(h.rows[2][3],'open');
+  assert.equal(h.rows[3][3],'external');
+  assert.equal(ev.getEndTime().getTime(),end);
+  assert.ok(h.writes.slice(writes).every(w=>['set','set-many'].includes(w[0])));
+  assert.equal(h.run('fqRecoverForgottenCompletion'),false);
+  assert.equal(h.rows[1][7],15);
+});
+
+test('clock recovery ignores mismatched linked events and edited start times',()=>{
+  const h=harness({settings:{B11:true}});
+  h.run('fqStart');
+  h.clock=h.at(100).getTime();
+  const id=h.rows[1][12], before=h.writes.length;
+  h.rows[1][12]='other';
+  assert.equal(h.run('fqRecoverForgottenCompletion'),false);
+  h.rows[1][12]=id;
+  h.rows[1][13]=vm.runInContext('new Date('+h.at(-2).getTime()+')',h.ctx);
+  assert.equal(h.run('fqRecoverForgottenCompletion'),false);
+  assert.equal(h.writes.length,before);
+});
+
+test('PC filter setup adds one default dropdown and preserves an existing configuration',()=>{
+  const h=harness();
+  vm.runInContext(`
+    var setupWrites=[], currentFields=['',''], sourceInUse=false;
+    var choices={isBlank:()=>!sourceInUse};
+    var projectDash={getRange(key){
+      return ({
+        'A10:B10':{getValues:()=>[currentFields],setValues:values=>{currentFields=values[0];setupWrites.push('row');}},
+        'D2:D':choices, 'D2':{setFormula:value=>setupWrites.push(value)},
+        'B10':{setDataValidation:rule=>setupWrites.push(rule)}
+      })[key];
+    }};
+    SpreadsheetApp.newDataValidation=()=>({
+      requireValueInRange(range,visible){if(range!==choices || !visible)throw new Error('wrong range');return this;},
+      setAllowInvalid(value){if(value)throw new Error('expected strict validation');return this;},
+      build(){return 'dropdown';}
+    });
+    fqInstallProjectFilter_(projectDash);
+    currentFields[1]='広報';
+    fqInstallProjectFilter_(projectDash);
+  `,h.ctx);
+  assert.equal(h.ctx.currentFields[1],'広報');
+  assert.equal(h.ctx.setupWrites.length,3);
+  assert.match(h.ctx.setupWrites[0],/指定なし.*FQ Tasks/);
+  assert.equal(h.ctx.setupWrites[1],'dropdown');
+  assert.throws(()=>vm.runInContext("currentFields=['既存の設定',''];fqInstallProjectFilter_(projectDash);",h.ctx),/Expected empty/);
+  assert.equal(h.ctx.setupWrites.length,3);
 });
