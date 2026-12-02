@@ -23,13 +23,18 @@ function fqMobileChoices_(s) {
   const format=t=>Utilities.formatDate(new Date(t),s.zone,'HH:mm');
   const events=fqTodayRows_(s).slice(0,50);
   return {
-    day:s.today, summary:fqSummary_(s),
+    day:s.today, summary:fqSummary_(s), weekly:fqMobileWeekly_(s),
     events:events.map(e=>({title:e.title,when:e.allDay?'終日':format(e.start)+'–'+format(e.end),status:e.status,
       canStart:e.status==='scheduled' && !e.allDay && e.end>s.now,taskId:e.taskId})),
     resume:s.tasks.filter(t=>t.status==='open' && t.split && t.actual>0).slice(0,50)
       .map(t=>({id:t.id,title:t.title,actual:t.actual})),
     working:s.tasks.filter(t=>t.status==='working').map(t=>({id:t.id,title:t.title,split:t.split})),
   };
+}
+function fqMobileWeekly_(s) {
+  // This is an optional, read-only panel. Its absence must not block task actions.
+  try { return fqWeeklyReport_(s.ss,s.now); }
+  catch (_) { return null; }
 }
 function fqMobileLoad() {
   return fqMobileChoices_(fqMobileSnapshot_());
