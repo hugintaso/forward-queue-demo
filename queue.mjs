@@ -1,4 +1,4 @@
-// Reconstructed demo; no dependency on the original Apps Script.
+// Task selection logic for the browser demo.
 export function selectTasks(tasks, today, device, available) {
   const rank = { high: 0, normal: 1, low: 2 };
   const compare = (a, b) => {
