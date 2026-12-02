@@ -7,11 +7,6 @@
     section{background:white;padding:1rem;margin:1rem 0;border-radius:14px} h2{font-size:1.1rem}
     button{font:inherit;min-height:44px;padding:.4rem .9rem;margin:.25rem;border:1px solid #146457;border-radius:8px;background:white;color:#11574c}
     button:disabled{opacity:.5} article{padding:.6rem 0;border-top:1px solid #e1e7ed}
-    details{background:white;margin:1rem 0;padding:0 1rem;border-radius:14px}
-    summary{cursor:pointer;min-height:44px;padding:.65rem 0;font-weight:700;box-sizing:border-box}
-    summary strong{font-weight:inherit} #week-days{list-style:none;margin:0;padding:0 0 .7rem}
-    #week-days li{display:flex;flex-wrap:wrap;gap:.25rem 1rem;justify-content:space-between;padding:.3rem 0;border-top:1px solid #e1e7ed}
-    #week-empty{margin:0;padding-bottom:.7rem}
     #message,#summary,#details{white-space:pre-line} dialog{width:min(420px,80vw);border:0;border-radius:14px}
   </style>
 </head>
@@ -24,11 +19,6 @@
   <section><h2>作業中</h2><div id="working"></div></section>
   <section><h2>今日の予定</h2><div id="events"></div></section>
   <section><h2>中断した作業</h2><div id="resume"></div></section>
-  <details id="weekly">
-    <summary>週間実績 <strong id="week-total"></strong></summary>
-    <p id="week-empty">実績を読み込み中です。</p>
-    <ul id="week-days" aria-label="日別の実績"></ul>
-  </details>
 </main>
 <dialog id="confirm"><h2>変更内容を確認</h2><p id="details"></p><button id="cancel" type="button">戻る</button><button id="apply" type="button">実行</button></dialog>
 <script>
@@ -67,33 +57,10 @@
       const row=document.createElement('article'); render(row,item); target.append(row);
     }
   }
-  const weeklyText=(count,minutes)=>count+'件・'+minutes+'分';
-  function renderWeek(report) {
-    const list=el('week-days'), empty=el('week-empty');
-    list.replaceChildren();
-    if (!report) {
-      el('week-total').textContent='';
-      empty.hidden=false;
-      empty.textContent='週間実績を取得できませんでした。設定を確認してください。';
-      return;
-    }
-    el('week-total').textContent=weeklyText(report.count,report.minutes);
-    for (const day of report.days) {
-      const row=document.createElement('li'), date=document.createElement('time');
-      date.dateTime=day.date;
-      date.textContent=day.date;
-      const amount=document.createElement('span');
-      amount.textContent=weeklyText(day.count,day.minutes);
-      row.append(date,amount);
-      list.append(row);
-    }
-    empty.hidden=report.days.length>0;
-    empty.textContent='今週の実績はまだありません。';
-  }
   function load(success='') {
     lock(true); msg('読み込み中…');
     google.script.run.withFailureHandler(fail).withSuccessHandler(s=>{
-      el('day').textContent=s.day;el('summary').textContent=s.summary;renderWeek(s.weekly);
+      el('day').textContent=s.day;el('summary').textContent=s.summary;
       list('events',s.events,'予定はありません。',(r,e)=>{
         r.textContent=e.when+' '+e.title+(e.status?' ['+e.status+']':'');
         if(e.canStart) r.append(button('着手','today',e.taskId));

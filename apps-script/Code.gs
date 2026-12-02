@@ -14,7 +14,6 @@ function onOpen() {
     .addItem('架空のサンプルを用意', 'fqSeed')
     .addItem('専用カレンダーを接続', 'fqConnect')
     .addItem('PC版のプロジェクト選択欄を追加', 'fqSetupProjectFilter')
-    .addItem('週間実績を初期設定', 'fqSetupWeeklyReport')
     .addSeparator().addItem('次の候補をプレビュー', 'fqPreview')
     .addItem('今日の予定とタスクの状態を確認', 'fqTodayTimeline')
     .addItem('今日の予定から着手する', 'fqStartFromToday')
@@ -38,7 +37,7 @@ function onOpen() {
 function fqSeed() {
   fqWithLock_(() => {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
-    if ([FQ_TASKS,FQ_DASHBOARD,'FQ Slots',FQ_COMPLETION_LOG].some(n=>ss.getSheetByName(n))) throw new Error('Existing FQ sheets were not changed. Start in a new spreadsheet.');
+    if ([FQ_TASKS,FQ_DASHBOARD,'FQ Slots'].some(n=>ss.getSheetByName(n))) throw new Error('Existing FQ sheets were not changed. Start in a new spreadsheet.');
     const tasks = ss.insertSheet(FQ_TASKS);
     tasks.getRange('E:E').setNumberFormat('@');
     tasks.getRange('L:L').setNumberFormat('@');
@@ -63,7 +62,6 @@ function fqSeed() {
     ]);
     ss.insertSheet('FQ Slots').getRange('A1:C1').setValues([FQ_SLOT_HEADER]);
     fqInstallProjectFilter_(dashboard);
-    fqInstallWeeklyReport_(ss,dashboard);
   });
 }
 
@@ -274,7 +272,6 @@ function fqApplyComplete_(s,done) {
       }
       sheet.getRange(row,4).setValue(t.status);
     });
-    if (done) fqRecordWeeklyCompletion_(s,end,next.find(t=>t.id===task.id).actual);
 }
 // Optional clock trigger, configured explicitly in the Apps Script editor.
 function fqRecoverForgottenCompletion() {
@@ -302,7 +299,6 @@ function fqRecoverForgottenCompletion() {
     next.forEach((t,i)=>{
       if (t.id!==task.id && t!==s.tasks[i]) s.sheet.getRange(t.row,4).setValue(t.status);
     });
-    fqRecordWeeklyCompletion_(s,end,completed.actual);
     return true;
   });
 }
@@ -492,84 +488,4 @@ function fqApplyAssignment_(s,action,status) {
   }
   s.sheet.getRange(task.row,13,1,2).setValues([[e.getId(),start]]);
   s.sheet.getRange(task.row,4).setValue(status);
-}
-
-const FQ_COMPLETION_LOG = 'FQ Completion Log';
-const FQ_WEEKLY_HEADER = ['completionDay','recordedMinutes'];
-
-function fqSetupWeeklyReport() {
-  fqWithLock_(() => {
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const dash = ss && ss.getSheetByName(FQ_DASHBOARD);
-    if (!dash || !ss.getSheetByName(FQ_TASKS)) throw new Error('Run sample setup first.');
-    fqInstallWeeklyReport_(ss,dash);
-  });
-}
-
-function fqInstallWeeklyReport_(ss,dash) {
-  const existing = ss.getSheetByName(FQ_COMPLETION_LOG);
-  if (existing && !fqIsWeeklyLog_(existing)) throw new Error('Existing completion log was not changed.');
-  if (existing && dash.getRange('A13').getValue()==='週間実績（明細を表示）') return;
-  if (!dash.getRange('A13:C22').isBlank()) throw new Error('Dashboard A13:C22 is already in use.');
-  const log = existing || ss.insertSheet(FQ_COMPLETION_LOG);
-  if (!existing) {
-    log.getRange('A:A').setNumberFormat('@');
-    log.getRange('A1:B1').setValues([FQ_WEEKLY_HEADER]);
-  }
-  dash.getRange('A13').setValue('週間実績（明細を表示）');
-  dash.getRange('B13').insertCheckboxes().setValue(false);
-
-  const dates = "'FQ Completion Log'!A2:A";
-  const minutes = "'FQ Completion Log'!B2:B";
-  const day = i=>'TEXT(TODAY()-WEEKDAY(TODAY(),2)+'+(i+1)+',"yyyy-mm-dd")';
-  const count = criterion=>'COUNTIF('+dates+',"d:"&'+criterion+')';
-  const sum = criterion=>'SUMIF('+dates+',"d:"&'+criterion+','+minutes+')';
-  const week = Array.from({length:7},(_,i)=>day(i));
-  dash.getRange('C13').setFormula('=('+week.map(count).join('+')+')&"件 ／ "&('+week.map(sum).join('+')+')&"分"');
-  const fold = expression=>'=IF($B$13,'+expression+',"")';
-  const values = [[fold('"日付"'),fold('"完了件数"'),fold('"実績（分）"')],...week.map((date,i) => [
-    fold(date),fold(count('A'+(i+16))),fold(sum('A'+(i+16)))
-  ])];
-  dash.getRange('A15:C22').setValues(values);
-}
-
-function fqIsWeeklyLog_(log) {
-  return log.getRange('A1:B1').getValues()[0].every((v,i)=>v===FQ_WEEKLY_HEADER[i]);
-}
-
-function fqRecordWeeklyCompletion_(s,when,minutes) {
-  if (!s.ss) return;
-  try {
-    const log = s.ss.getSheetByName(FQ_COMPLETION_LOG);
-    if (!log || !fqIsWeeklyLog_(log)) return;
-    if (!Number.isSafeInteger(minutes) || minutes<0) return;
-    const day = Utilities.formatDate(new Date(when),s.ss.getSpreadsheetTimeZone(),'yyyy-MM-dd');
-    log.appendRow(['d:'+day,minutes]);
-  } catch (error) {
-    // A statistics write must not turn a successful completion into a retry.
-    console.warn('Weekly completion statistics could not be recorded.');
-  }
-}
-
-function fqWeeklyReport_(ss,now) {
-  const log = ss.getSheetByName(FQ_COMPLETION_LOG);
-  if (!log || !fqIsWeeklyLog_(log)) return null;
-  const today = Utilities.formatDate(new Date(now),ss.getSpreadsheetTimeZone(),'yyyy-MM-dd');
-  const utc = new Date(today+'T00:00:00Z');
-  utc.setUTCDate(utc.getUTCDate()-((utc.getUTCDay()+6)%7));
-  const days = Array.from({length:7},(_,i)=>{
-    const date = new Date(utc.getTime()+i*86400000).toISOString().slice(0,10);
-    return {date,count:0,minutes:0};
-  });
-  const end = log.getLastRow();
-  if (end>1) {
-    const byDate = new Map(days.map(d=>[d.date,d]));
-    log.getRange(2,1,end-1,2).getValues().forEach(([date,minutes])=>{
-      const day = typeof date==='string' && date.startsWith('d:') && byDate.get(date.slice(2));
-      if (!day || !Number.isSafeInteger(minutes) || minutes<0) return;
-      day.count++;
-      day.minutes += minutes;
-    });
-  }
-  return {days,count:days.reduce((n,d)=>n+d.count,0),minutes:days.reduce((n,d)=>n+d.minutes,0)};
 }
